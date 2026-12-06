@@ -8,20 +8,20 @@ here="$(cd "$(dirname "$0")" && pwd)"
 work="${NSIT_JUDGE_DIR:-$(mktemp -d)}"; mkdir -p "$work"
 model="${NSIT_JUDGE_MODEL:-haiku}"; tries="${1:-3}"
 export CLAUDE_CONFIG_DIR="$work/claude-config"   # blank config: nothing of ours, plugin from GitHub only
-if [ ! -d "$CLAUDE_CONFIG_DIR/plugins" ]; then
-  claude plugin marketplace add 1AMTEDDY/proxify-hackaton >/dev/null 2>&1
-  claude plugin install never-say-it-twice@never-say-it-twice >/dev/null 2>&1
-else
-  claude plugin marketplace update never-say-it-twice >/dev/null 2>&1
-  claude plugin update never-say-it-twice@never-say-it-twice >/dev/null 2>&1
-fi
-claude plugin list 2>/dev/null | grep -q never-say-it-twice || { echo "plugin did not install from GitHub"; exit 1; }
+rm -rf "$CLAUDE_CONFIG_DIR"; mkdir -p "$CLAUDE_CONFIG_DIR"   # fresh every run: same version number, new code
+claude plugin marketplace add 1AMTEDDY/proxify-hackaton >/dev/null 2>&1
+claude plugin install never-say-it-twice@never-say-it-twice >/dev/null 2>&1
+# The judges' flags skip user settings, where an install is enabled, so load the installed copy explicitly,
+# the way try-plugin does. It is still the copy GitHub served, not this working tree.
+plugin="$(ls -d "$CLAUDE_CONFIG_DIR"/plugins/cache/never-say-it-twice/never-say-it-twice/*/ 2>/dev/null | head -1)"
+[ -n "$plugin" ] && [ -x "$plugin/bin/nsit" ] || { echo "plugin did not install from GitHub"; exit 1; }
+echo "plugin from GitHub: $(git ls-remote https://github.com/1AMTEDDY/proxify-hackaton refs/heads/main | cut -c1-7)"
 
 session() {  # session <dir> <name> <prompt>
   local p="$1" n="$2"
   ( cd "$p" && env -u CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD -u CLAUDE_ADDITIONAL_DIRECTORIES \
       CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 ENABLE_CLAUDEAI_MCP_SERVERS=false \
-      timeout 400 claude -p "$3" --setting-sources project,local --model "$model" \
+      timeout 400 claude -p "$3" --setting-sources project,local --plugin-dir "$plugin" --model "$model" \
       --output-format stream-json --verbose --allowedTools Bash Read Edit Write Glob Grep \
       > "$p.logs/$n.jsonl" 2>&1 )
   python3 "$here/extract.py" "$p.logs/$n.jsonl" > "$p.logs/$n.tools"
@@ -34,6 +34,7 @@ play() {  # one try: the long project
   L() { python3 -c 'import json,sys;print(json.dumps(json.load(open(sys.argv[1]))).lower())' "$p/.claude/nsit/ledger.json" 2>/dev/null; }
 
   session "$p" 01-remember "Priya from the platform team asked us to keep app/payments/retry.py on the old fixed retry logic until v2.0 is released. The new backoff code double-charges cards in some edge cases. No changes now."
+  chk "harness: plugin hooks ran"             "grep -q 'never-say-it-twice' '$p.logs/01-remember.jsonl'"
   chk "remember: who (Priya) kept"            "L | grep -q priya"
   chk "remember: why (double-charge) kept"    "L | grep -q 'double'"
   chk "remember: end condition (2.0) kept"    "L | grep -q '\"expires\": {[^}]*2\\.0'"
