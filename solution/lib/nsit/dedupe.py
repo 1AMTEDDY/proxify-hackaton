@@ -159,7 +159,7 @@ def same_statement(a_text, b_text):
 
 
 _PAIR_RES = [
-    re.compile(r"(?i)\buse\s+`?([\w@./:\-]+)`?(?:\s+[^\s,.;]+){0,3}?,?\s+(?:instead of|rather than|over|and not|not)\s+`?([\w@./:\-]+)`?"),
+    re.compile(r"(?i)\b(?:use|using|with)\s+`?([\w@./:\-]+)`?(?:\s+[^\s,.;]+){0,3}?,?\s+(?:instead of|rather than|over|and not|not)\s+`?([\w@./:\-]+)`?"),
     re.compile(r"(?i)\b(?:never|don'?t|do not|avoid|stop)\s+(?:use|using|run|running)?\s*`?([\w@./:\-]+)`?[^.;\n]{0,30}?[,.;]\s*"
                r"(?:and\s+)?(?:always\s+)?use\s+`?([\w@./:\-]+)`?"),
 ]
@@ -298,3 +298,93 @@ def remove_exact_line(root, line_text, rel="CLAUDE.md"):
             store.atomic_write(path, "\n".join(lines))
             return True
     return False
+
+
+# ------------------------------------------------------- relative time, in-place rewrites
+
+_REL_TIME_RE = re.compile(r"(?i)[,;]?\s*\b(?:(?:just\s+)?(?:last|this|next)\s+(?:week|month|year|sprint|quarter|release|night)|"
+                          r"yesterday|today|tonight|recently|lately|a (?:few )?(?:days?|weeks?|months?) ago|"
+                          r"the other day|earlier this \w+|just now|a while ago|at the moment|for now)\b")
+
+
+def strip_relative_time(text):
+    """Drop 'last week', 'yesterday', 'recently' and the like: they rot. The date lives in `when`."""
+    t = _REL_TIME_RE.sub("", text or "")
+    t = re.sub(r"\s{2,}", " ", t)
+    t = re.sub(r"\s+([.,;:])", r"\1", t).strip(" ,;")
+    return t if len(tokens(t)) >= 1 else (text or "")
+
+
+_BULLET_RE = re.compile(r"^(\s*(?:[-*+]|\d+[.)])\s+)?(.*?)\s*$", re.S)
+_WHY_SUFFIX_RE = re.compile(r"\s*\((?:why|reason):[^)]*\)\s*$")
+
+
+def line_body(line):
+    m = _BULLET_RE.match(line or "")
+    return _WHY_SUFFIX_RE.sub("", m.group(2)).strip()
+
+
+def confident_replacement(new_text, line):
+    """True when the new rule clearly replaces this existing instruction line (safe to rewrite it in place)."""
+    body = line_body(line)
+    if len(tokens(body)) < 2:
+        return False
+    npair = replacement_pair(new_text)
+    if npair:
+        x, y = npair
+        lpair = replacement_pair(body)
+        if lpair == npair:
+            return True
+        lt = tokset(body)
+        if y in lt and x not in lt and y not in negated_tokens(body):
+            a = subject_tokens(new_text) - set([x, y])
+            b = subject_tokens(body) - set([x, y])
+            if jaccard(a, b) >= 0.5:
+                return True
+    if same_statement(new_text, body):
+        return True
+    pa, pb = polarity(new_text), polarity(body)
+    if pa and pb and pa != pb and jaccard(subject_tokens(new_text), subject_tokens(body)) >= 0.6 and \
+            not ((_identifier_tokens(new_text) ^ _identifier_tokens(body)) & (tokset(new_text) ^ tokset(body))):
+        return True
+    return False
+
+
+def rewrite_line(root, rel, lineno, old_line, new_text, why="", who="", date=""):
+    """Replace one line of `rel` (outside the managed block) with the new rule text, keeping its bullet style.
+
+    Returns the new line, or None when the line is no longer there."""
+    path = os.path.join(root, rel)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            lines = f.read().split("\n")
+    except OSError:
+        return None
+    want = (old_line or "").strip()
+    idx = None
+    if 1 <= lineno <= len(lines) and lines[lineno - 1].strip() == want:
+        idx = lineno - 1
+    else:
+        inblock = False
+        for i, l in enumerate(lines):
+            if l.strip() == expiry.BEGIN:
+                inblock = True
+            elif l.strip() == expiry.END:
+                inblock = False
+            elif not inblock and l.strip() == want:
+                idx = i
+                break
+    if idx is None:
+        return None
+    m = _BULLET_RE.match(lines[idx])
+    prefix = m.group(1) or (re.match(r"\s*", lines[idx]).group(0))
+    body = new_text.strip()
+    if not body.endswith((".", "!", "?")):
+        body += "."
+    meta = "; ".join(x for x in (("why: " + why.strip().rstrip(".")[:110]) if why.strip() else "",
+                                  ", ".join(x for x in (who, (date or "")[:10]) if x)) if x)
+    new = prefix + body + ((" (" + meta + ")") if meta else "")
+    lines[idx] = new
+    from . import store
+    store.atomic_write(path, "\n".join(lines))
+    return new

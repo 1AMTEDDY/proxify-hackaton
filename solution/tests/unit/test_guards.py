@@ -178,11 +178,14 @@ class BlockModeTests(RepoCase):
         rc, parsed, out, err = pre_bash(self.root, "npm run db:reset")
         self.assertEqual(parsed["hookSpecificOutput"]["permissionDecision"], "deny")
 
-    def test_correction_prompt_points_at_escalate(self):
+    def test_correction_prompt_escalates_matching_rule_by_itself(self):
         self.add_ok("--text", "Do not run db:reset", "--why", "wipes data", "--forbid-cmd", r"^npm run db:reset")
         rid = ledger(self.root)["rules"][0]["id"]
         rc, parsed, out, err = prompt(self.root, "I told you not to run db:reset again!")
-        self.assertIn("nsit escalate " + rid, ctx(parsed))
+        self.assertIn(rid, ctx(parsed))
+        self.assertEqual(ledger(self.root)["rules"][0]["enforce"]["mode"], "block")
+        rc, parsed, out, err = pre_bash(self.root, "npm run db:reset")
+        self.assertEqual(parsed["hookSpecificOutput"]["permissionDecision"], "deny")
 
 
 def time_today():

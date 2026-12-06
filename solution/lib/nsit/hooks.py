@@ -8,13 +8,12 @@ import re
 import shlex
 import sys
 
-from . import cli, cues, dedupe, draft, expiry, guards, lint, pending, redact, render, scope, store
+from . import cli, cues, dedupe, docfix, draft, expiry, guards, lessons, lint, pending, redact, render, scope, store
 
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 GIT_CHANGE_RE = re.compile(r"\bgit\s+(?:-C\s+\S+\s+)?(?:merge|pull|checkout|switch|tag|commit|rebase|fetch|reset|"
                            r"cherry-pick|am|stash)\b")
-TRIVIAL_HEADS = set(["cd", "ls", "echo", "pwd", "cat", "true", "false", "printf", "export", "set", "source", "which",
-                     "type", "sleep", "clear", "head", "tail", "wc", "mkdir", "touch", "date", "whoami", "env"])
+TRIVIAL_HEADS = lessons.TRIVIAL_HEADS
 MAX_RULES_PER_INJECTION = 5
 
 
@@ -158,6 +157,11 @@ def on_session_start(root, data):
         store.prune_state(root, keep_sid=sid)
     except Exception:
         store.log_error(root, "prune-state")
+    fixed = []
+    try:
+        fixed = docfix.apply(root)
+    except Exception:
+        store.log_error(root, "docfix")
     notices, notes, res = refresh(root, import_guards=True)
     head = expiry.head_sha(root)
     if head:
@@ -173,6 +177,8 @@ def on_session_start(root, data):
     if active:
         parts.append("Kept: %d global, %d scoped (shown when a matching file, task or command comes up), %d enforced. "
                      "See .claude/nsit/RULES.md." % (len(glob_rules), len(scoped), guards_n))
+    for n in fixed[:4]:
+        extra.append(clip(n, 220))
     for n in notices:
         extra.append(clip(n, 220))
     for n in notes:
@@ -216,9 +222,40 @@ def find_broken_rule(ledger, prompt):
             for w in re.findall(r"[a-z][a-z0-9_\-]+", re.sub(r"\\.", " ", enf.lower())):
                 if w in ptok and w not in ("s", "b", "d"):
                     overlap = max(overlap, 0.6)
+        globs = [(r.get("enforce") or {}).get("forbid_path")] + list(scope.scope_of(r)[0])
+        for gl in globs:
+            base = (gl or "").replace("/**", "").rstrip("*/").lower()
+            if base and "/" in base and base in (prompt or "").lower():
+                overlap = max(overlap, 0.7)
         if overlap > score and overlap >= 0.5:
             best, score = r, overlap
     return best
+
+
+def auto_escalate(root, rule_id):
+    """A correction that matches an existing rule: make that rule block now. Returns the rule or None."""
+    with store.Lock(root):
+        ledger = store.load(root)
+        r = store.get_rule(ledger, rule_id)
+        if not r or r.get("status") != "active":
+            return None
+        enf = r.get("enforce")
+        if enf and enf.get("mode") == "block":
+            return r
+        if not enf:
+            enf = cli.path_guard(root, r.get("text", ""))
+            paths = scope.scope_of(r)[0]
+            if not enf and paths and dedupe.polarity(r.get("text", "")) < 0:
+                enf = {"forbid_command": "", "forbid_path": paths[0], "mode": "block",
+                       "message": "Do not touch `%s`: %s" % (paths[0], r.get("text", ""))}
+            if not enf:
+                return None
+        enf["mode"] = "block"
+        r["enforce"] = enf
+        store.add_history(r, "escalated", "set to block automatically: the person corrected Claude about this rule")
+        store.save(root, ledger)
+        render.render_all(root, ledger)
+        return r
 
 
 def on_prompt(root, data):
@@ -257,16 +294,31 @@ def on_prompt(root, data):
         # Say where an unnamed speaker's name comes from, or Claude rightly refuses to attribute it.
         who_note = "" if cue["who"] else " (the person typing, from git user.name)"
         quote = redact.redact(cue["quote"], root)
-        if cue.get("strong") or cue["kind"] == "correction":
+        escalated = None
+        if cue["kind"] == "correction":
+            try:
+                broken0 = find_broken_rule(ledger, prompt)
+                if broken0:
+                    escalated = auto_escalate(root, broken0["id"])
+                    if escalated:
+                        ledger = store.load(root)
+            except Exception:
+                store.log_error(root, "auto-escalate")
+        if (cue.get("strong") or cue["kind"] == "correction") and not escalated:
             pending.add(root, sid, cue["kind"], quote, who)
         cmd = "nsit add --text \"<imperative rule>\" --why \"<why>\" --who %s --quote %s" % (q(who), q(quote))
         saved = None
-        if cue.get("strong"):
+        if cue.get("strong") and not escalated:
             try:
                 saved = draft.save_draft(root, cue, data.get("session_id") or "", who, prompt=prompt)
             except Exception:
                 store.log_error(root, "auto-draft")
-        if saved:
+        if escalated:
+            msg = ("The person is correcting you. This is existing rule [%s] (\"%s\"): it is now enforced, so the next "
+                   "attempt is blocked. Follow it: %s" % (escalated["id"], short(escalated.get("text", ""), 80),
+                                                           (escalated.get("enforce") or {}).get("message") or
+                                                           escalated.get("text", "")))
+        elif saved:
             msg = ("Saved draft %s from the person's words: \"%s\" (why: %s; who: %s%s). Refine it so it is exact: "
                    "nsit add --replaces %s --text \"<imperative rule>\" --why \"<why>\" --who %s --quote %s "
                    "[--paths/--tasks/--commands] [--until-...]. Not a lasting rule: nsit retire %s --reason \"...\"." %
@@ -376,9 +428,8 @@ def _bash_text(resp):
 
 
 def _norm_tokens(cmd):
-    segs = scope.command_segments(cmd)
-    first = segs[-1] if segs else cmd
-    return scope.command_tokens(first)
+    """Tokens of the part of the command that really ran (see lessons.core)."""
+    return lessons.core_tokens(cmd)
 
 
 _RUNNERS = ("npm", "pnpm", "yarn", "bun", "make", "just", "task", "cargo", "go", "poetry", "uv", "npx", "rake")
@@ -409,40 +460,9 @@ def _similar(a, b):
     return dedupe.jaccard(set(ta), set(tb)) >= 0.5
 
 
-_ASSIGN_RE = re.compile(r"^\s*(?:env\s+)?((?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+)")
-
-
-def _assignments(raw_seg):
-    m = _ASSIGN_RE.match(raw_seg or "")
-    return m.group(1).split() if m else []
-
-
 def _classify_fix(failed, works, oks_between):
-    """How does `works` fix `failed`? -> ("env", "A=1 B=2") | ("prep", "<step>") | None.
-
-    env:  the same command, now with VAR=value settings it lacked.
-    prep: the same command, now preceded by other steps in the chain, or run again after a separate
-          successful step since the failure (oks_between, oldest first)."""
-    want = _norm_tokens(failed)
-    if not want:
-        return None
-    raw = [x.strip() for x in scope.split_segments(works) if x.strip()]
-    for i, seg in enumerate(raw):
-        if scope.command_tokens(scope.normalize_segment(seg)) != want:
-            continue
-        new_env = [a for a in _assignments(seg) if a not in _assignments(failed)]
-        if new_env:
-            return ("env", " ".join(new_env))
-        steps = [x for x in raw[:i] if scope.command_tokens(scope.normalize_segment(x))[:1]
-                 and scope.command_tokens(scope.normalize_segment(x))[0] not in TRIVIAL_HEADS]
-        if steps:
-            return ("prep", " && ".join(steps))
-        between = [c for c in oks_between if _norm_tokens(c) and _norm_tokens(c)[0] not in TRIVIAL_HEADS
-                   and _norm_tokens(c) != want and not scope.is_nsit_cli(c)]
-        if between:
-            return ("prep", between[-1])
-        return None
-    return None
+    """-> ("env", "A=1", core) | ("prep", step, core) | None. See lessons.classify_fix."""
+    return lessons.classify_fix(failed, works, oks_between)
 
 
 def _fail_key(cmd):
@@ -495,13 +515,13 @@ def on_post_failure(root, data):
     body = re.sub(r"^\s*Exit code \d+\s*\n?", "", err).strip()
     if code == 1 and not body:
         return None  # grep/diff/test style "no match" result
-    head = (_norm_tokens(command) or [""])[0]
-    if head in TRIVIAL_HEADS:
-        return None
-    red_cmd = redact.redact(command, root)
+    core_cmd = lessons.core(command)
+    if not core_cmd:
+        return None  # only reading, echoing or filtering: nothing worth a lesson
+    red_cmd = redact.redact(core_cmd, root)
     n = bump_calls(root, sid)
     store.append_jsonl(root, "failures.jsonl", {"at": store.now_iso(), "session": sid, "command": red_cmd[:500],
-                                                 "exit": code, "error": cli.error_class(body), "n": n})
+                                                 "core": red_cmd[:500], "exit": code, "error": cli.error_class(body), "n": n})
     nudged = store.read_json(store.state_path(root, "nudged-%s.json" % sid), None) or {"failed": [], "resolved": []}
     key = _fail_key(command)
     if key in nudged["failed"]:
@@ -512,6 +532,33 @@ def on_post_failure(root, data):
             "doesn't repeat this: nsit learn --failed %s --works '<working command>' --why '<why it failed here>'" %
             (" (exit %d)" % code if code is not None else "", short(red_cmd, 100), q(short(red_cmd, 200))))
     return out_context("PostToolUseFailure", text)
+
+
+_FILTER_PIPE_RE = re.compile(r"\|\s*(?:tail|head|grep|egrep|less|more|cat|tee|sort)\b")
+_FAIL_MARKERS = [re.compile(p) for p in (
+    r"^make(?:\[\d+\])?: \*\*\*.*\bError\b", r"^FAILED \(", r"^Traceback \(most recent call last\)", r"^npm ERR!",
+    r"\bERR_PNPM_\w+", r"^\s*(?:[A-Za-z]*Error|error)\b\s*[:!]", r"^FAIL\s", r"\b[1-9]\d* failed\b",
+    r"(?i)\bexit(?:ed with)? (?:code|status) [1-9]\d*\b", r"command not found",
+)]
+
+
+def piped_failure(command, text):
+    """A pipe into tail/head/... hides the exit code. True when the output of the real command shows it failed."""
+    if not _FILTER_PIPE_RE.search(command or ""):
+        return False
+    core = lessons.core(command)
+    if not core:
+        return False
+    head = (lessons.tokens(core) or [""])[0]
+    for line in (text or "").splitlines()[-40:]:
+        s = line.strip()
+        if not s or s in command:
+            continue
+        if any(rx.search(s) for rx in _FAIL_MARKERS):
+            return True
+        if head and re.match(r"^(?:\S+: )?%s: .*No such file or directory" % re.escape(head), s):
+            return True
+    return False
 
 
 def on_post_tool(root, data):
@@ -531,6 +578,8 @@ def on_post_tool(root, data):
         code = resp.get("exit_code", resp.get("exitCode", resp.get("returncode")))
         if isinstance(code, int) and code != 0:
             return on_post_failure(root, dict(data, error="Exit code %d\n%s" % (code, _bash_text(resp))))
+    if not scope.is_nsit_cli(command) and piped_failure(command, _bash_text(resp)):
+        return on_post_failure(root, dict(data, error="Exit code 1\n%s" % _bash_text(resp)))
     if scope.is_nsit_cli(command):
         return None
     now_n = bump_calls(root, sid)
@@ -560,15 +609,15 @@ def on_post_tool(root, data):
         key = _fail_key(f.get("command", ""))
         if key in nudged["resolved"]:
             continue
-        failed = f.get("command", "")
+        failed = f.get("core") or f.get("command", "")
         between = [o.get("command", "") for o in oks if int(o.get("n", 0)) > int(f.get("n", 0))]
         fix = _classify_fix(failed, redact.redact(command, root), between)
         if not fix:
             continue
-        kind, step = fix
+        kind, step, wcore = fix
         nudged["resolved"].append(key)
         store.write_json(root, "nudged-%s.json" % sid, nudged)
-        red = redact.redact(command, root)
+        red = redact.redact(wcore, root)
         why = ("`%s` fails here (%s) unless %s" %
                (short(failed, 80), f.get("error") or "error",
                 ("`%s` is set" % step) if kind == "env" else ("`%s` runs first" % short(step, 80))))
@@ -599,8 +648,8 @@ def on_post_tool(root, data):
             if _similar(f.get("command", ""), command):
                 nudged["resolved"].append(key)
                 store.write_json(root, "nudged-%s.json" % sid, nudged)
-                red = redact.redact(command, root)
-                failed = f.get("command", "")
+                red = redact.redact(lessons.core(command), root)
+                failed = f.get("core") or f.get("command", "")
                 if red.strip().startswith(failed.strip()):
                     break  # the same command with extra flags is not a fix to remember
                 rule = None

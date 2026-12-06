@@ -551,7 +551,8 @@ def _path_problem(root, tok, have_basename):
         first = t.split("/")[0]
         if "." not in t and first in ("", "usr", "etc", "var", "tmp", "bin", "dev", "opt", "home"):
             return ""
-        if re.match(r"^[a-z]+/[a-z]+$", t) and not os.path.isdir(os.path.join(root, first)):
+        if re.match(r"^[a-z]+/[a-z]+$", t) and not os.path.isdir(os.path.join(root, first)) \
+                and not tok.endswith("/"):
             return ""  # "and/or", "client/server": prose, not a path
         if os.path.exists(os.path.join(root, t)):
             return ""

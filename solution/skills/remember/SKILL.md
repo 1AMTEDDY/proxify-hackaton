@@ -38,6 +38,8 @@ Run `nsit list --json` and look for the same topic. If one exists, pass `--repla
 
 `add` also prints any line in CLAUDE.md or `.claude/rules/` that conflicts with the new rule. If one of them contradicts it, rerun with `--replaces-line "<the exact line>"` so it is removed in place. Don't leave two lines that disagree.
 
+`add` rewrites a CLAUDE.md line in place when the new rule clearly replaces it (add `--no-rewrite` to stop that). A rule that says never to edit a path gets a path guard on its own.
+
 ## 3. Repeat corrections get blocked
 
 If they are correcting something that is already written down, or you broke the same rule before, a reminder isn't enough. Add a guard:
@@ -57,7 +59,7 @@ When a command failed and you found what works, record it:
 nsit learn --failed "<command that failed>" --works "<command that works>" --why "<what is true about this project>" [--paths ...] [--block]
 ```
 
-Do it as soon as the fix works, not at the end of the session. Say why it failed (wrong version, missing flag, other directory), not just what to type.
+Do it as soon as the fix works, not at the end of the session. If the fix is a setting (`APP_ENV=test make test`) or a step that must run first, `learn` records it as a reminder and never blocks the command. Say why it failed (wrong version, missing flag, other directory), not just what to type.
 
 `learn` blocks the exact failed command by default, and the deny message names the working command. Use `--warn` to warn first or `--no-block` for a reminder only. The hooks may have saved a lesson draft already. If so, run `nsit learn` with the same commands and a better `--why`. It replaces the draft.
 

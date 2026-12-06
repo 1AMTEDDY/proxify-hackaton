@@ -1,5 +1,6 @@
 """Guards: rules with enforce patterns, watch-guards imported from CLAUDE.md, and evaluation."""
 import datetime
+import os
 import re
 
 from . import expiry, scope, store
@@ -172,6 +173,41 @@ def _plain_command(rest, verb_is_run):
     return " ".join(out)
 
 
+_PATH_NEG = (r"(?:never|don'?t|do not|dont|must not|should not|shouldn'?t|mustn'?t|avoid|stop|no)\s+(?:ever\s+)?"
+             r"(?:again\s+)?")
+_PATH_VERB = (r"(?:hand[- ]?edit(?:ing)?|edit(?:ing)?|modify(?:ing)?|chang(?:e|ing)|touch(?:ing)?|"
+              r"writ(?:e|ing)\s+to|overwrit(?:e|ing)|commit(?:ting)?\s+(?:directly\s+)?to|delet(?:e|ing)|remov(?:e|ing))")
+_PATH_PROHIBITION_RE = re.compile(r"(?i)\b" + _PATH_NEG + _PATH_VERB + r"\b((?:[^.;!?\n]|\.(?=[^\s]))*)")
+_PATH_SOFTENERS = re.compile(r"(?i)\b(unless|without|except|ask|before|if you|when you)\b")
+
+
+def path_prohibition(text, root=None):
+    """'Never hand-edit anything under `app/generated`' -> 'app/generated/**'. None when the text names no path."""
+    for m in _PATH_PROHIBITION_RE.finditer(text or ""):
+        if _PATH_SOFTENERS.search(m.group(0)):
+            continue
+        for tok in m.group(1).split():
+            raw = tok.strip()
+            ticked = raw.startswith("`")
+            t = raw.strip("`\"'()[],.;:")
+            if not t or t.startswith(("http:", "https:", "-")):
+                continue
+            has_ext = bool(re.search(r"\.\w{1,5}$|^\.", t))
+            if "/" not in t and not (has_ext and (ticked or (root and os.path.exists(os.path.join(root, t))))):
+                continue
+            if re.match(r"^(?:and|or|e\.g|i\.e)", t, re.I) or t in ("/", "./"):
+                continue
+            if t.startswith("./"):
+                t = t[2:]
+            last = t.rstrip("/").rsplit("/", 1)[-1]
+            if "*" in t:
+                return t
+            if t.endswith("/") or "." not in last or (root and os.path.isdir(os.path.join(root, t))):
+                return t.rstrip("/") + "/**"
+            return t
+    return None
+
+
 def extract_from_text(lines):
     """[(lineno, clean_line, forbidden_cmd, alternative_or_None)] from (no, text) pairs."""
     found = []
@@ -206,21 +242,38 @@ def extract_from_text(lines):
 def import_claude_md_guards(root, ledger):
     """Create/retire watch guards from CLAUDE.md lines. Returns list of changes (strings)."""
     changes = []
-    present = {}
+    present = {}  # key -> (rel, no, clean, label, alt, enforce-part)
     for rel in expiry.claude_md_files(root):
         lines = expiry.read_lines_outside_block(root + "/" + rel)
         for no, clean, cmd, alt in extract_from_text(lines):
-            present[command_regex(cmd)] = (rel, no, clean, cmd, alt)
-    by_pat = {}
+            present[("cmd", command_regex(cmd))] = (rel, no, clean, cmd, alt)
+        for no, line in lines:
+            clean = _clean_line(line)
+            if not clean or clean.startswith("#"):
+                continue
+            glob = path_prohibition(clean, root)
+            if glob:
+                present.setdefault(("path", glob), (rel, no, clean, glob, None))
+    by_key = {}
     for r in ledger["rules"]:
         if (r.get("source") or {}).get("kind") == "claude-md" and r.get("enforce"):
-            by_pat[r["enforce"].get("forbid_command")] = r
-    for pat, (rel, no, clean, cmd, alt) in sorted(present.items()):
-        if pat in by_pat:
+            e = r["enforce"]
+            by_key[("path", e["forbid_path"]) if e.get("forbid_path") else ("cmd", e.get("forbid_command"))] = r
+    for key, (rel, no, clean, label, alt) in sorted(present.items()):
+        if key in by_key:
             continue
-        alt = alt or _alternative_in(clean, cmd)
+        alt = alt or _alternative_in(clean, label)
         author, when = blame_line(root, rel, no)
-        msg = ("Use `%s` instead of `%s`." % (alt, cmd)) if alt else ("Do not run `%s`; follow the rule in %s." % (cmd, rel))
+        if key[0] == "cmd":
+            msg = ("Use `%s` instead of `%s`." % (alt, label)) if alt else \
+                ("Do not run `%s`; follow the rule in %s." % (label, rel))
+            enforce = {"forbid_command": key[1], "forbid_path": "", "mode": "block", "message": msg}
+            watch = "`%s`" % label
+        else:
+            msg = ("Do not edit `%s` by hand. Use `%s` instead." % (label, alt)) if alt else \
+                ("Do not edit `%s`; follow the rule in %s line %d." % (label, rel, no))
+            enforce = {"forbid_command": "", "forbid_path": key[1], "mode": "block", "message": msg}
+            watch = "edits to `%s`" % label
         rule = {
             "id": store.new_id(ledger, clean),
             "type": "guard",
@@ -232,7 +285,7 @@ def import_claude_md_guards(root, ledger):
             "scope": {"paths": [], "tasks": [], "commands": []},
             "expires": None,
             "anchors": [],
-            "enforce": {"forbid_command": pat, "forbid_path": "", "mode": "block", "message": msg},
+            "enforce": enforce,
             "violations": 0,
             "status": "active",
             "status_reason": "",
@@ -241,9 +294,9 @@ def import_claude_md_guards(root, ledger):
         }
         store.add_history(rule, "imported", "watch guard imported from %s line %d" % (rel, no))
         ledger["rules"].append(rule)
-        changes.append("watching `%s` (from %s:%d)" % (cmd, rel, no))
-    for pat, r in sorted(by_pat.items(), key=lambda kv: kv[1]["id"]):
-        if r.get("status") == "active" and pat not in present:
+        changes.append("watching %s (from %s:%d)" % (watch, rel, no))
+    for key, r in sorted(by_key.items(), key=lambda kv: kv[1]["id"]):
+        if r.get("status") == "active" and key not in present:
             r["status"] = "retired"
             r["status_reason"] = "the line was removed from CLAUDE.md"
             store.add_history(r, "retired", r["status_reason"])
@@ -300,11 +353,29 @@ def evaluate_bash(ledger, command):
             rx = re.compile(pat)
         except re.error:
             continue
+        if _is_the_fix(r, command):
+            continue
         for sg in segs:
             if rx.search(sg):
                 hits.append((r, sg))
                 break
     return hits
+
+
+def _is_the_fix(rule, command):
+    """True when the command carries the working form a lesson names (same settings or steps): never deny it."""
+    works = ((rule.get("enforce") or {}).get("works") or "").strip()
+    if rule.get("type") != "lesson" or not works:
+        return False
+    from . import lessons
+    if " ".join(works.split()) in " ".join(command.split()):
+        return True
+    want = set(a for seg in lessons.segments(works) for a in lessons.assignments(seg))
+    if want:
+        have = set(a for seg in lessons.segments(command) for a in lessons.assignments(seg))
+        have |= set(w for seg in lessons.segments(command) for w in seg.split() if "=" in w and w.split("=")[0].isidentifier())
+        return want <= have
+    return False
 
 
 def evaluate_path(ledger, root, file_path):

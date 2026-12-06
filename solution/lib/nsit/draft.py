@@ -70,7 +70,23 @@ def parse_paths(root, sentence):
     return out[:3]
 
 
+_MOVED_RE = re.compile(
+    r"(?i)\b(?:moved|switched|migrated|changed|went)\s+(?:over\s+)?from\s+`?([\w@./\-]+)`?\s+to\s+"
+    r"`?([\w@./\-]+(?:\s+[\w@./\-]+){0,2}?)`?(?=\s*(?:[.,;!?]|$)|\s+(?:last|yesterday|recently|because|since|and|this|now|to|so)\b)")
+
+
+def moved_text(sentence):
+    """'we moved from black to ruff format last week' -> 'Use ruff format, not black'."""
+    m = _MOVED_RE.search(sentence or "")
+    if not m:
+        return None
+    return "Use %s, not %s" % (m.group(2).strip(), m.group(1).strip())
+
+
 def derive_text(sentence):
+    moved = moved_text(sentence)
+    if moved:
+        return moved
     t = sentence.strip()
     m = _WHY_RE.search(t)
     if m:
@@ -83,6 +99,7 @@ def derive_text(sentence):
     t = t.rstrip(". ")
     if len(t) < 6:
         t = sentence.strip().rstrip(". ")
+    t = dedupe.strip_relative_time(t)
     t = t[:1].upper() + t[1:]
     return t[:200]
 
@@ -155,6 +172,10 @@ def save_draft(root, cue, session, who, prompt=None):
                 enf = {"forbid_command": guards.command_regex(c), "forbid_path": "", "mode": "block",
                        "message": "The person already told you not to run `%s`; follow the rule: %s" % (c, text)}
                 break
+    if not enf:
+        enf = cli.path_guard(root, sentence)
+        if enf and enf["forbid_path"] not in paths:
+            paths = paths + [enf["forbid_path"]]
     with store.Lock(root):
         ledger = store.load(root)
         for r in ledger["rules"]:
@@ -177,6 +198,10 @@ def save_draft(root, cue, session, who, prompt=None):
         if any(not o[0].get("draft") for o in overlaps):
             return None  # an existing rule already says this
         cli.insert_rule(root, ledger, rule, allow_supersede=True)
+        if dedupe.replacement_pair(text):
+            hits = dedupe.scan_lines(root, text, forbid_cmd=(enf or {}).get("forbid_command"))
+            why_line = "" if "no reason given yet" in rule["why"] else rule["why"]
+            cli.rewrite_lines_for(root, rule, text, why_line, who, hits)
         store.save(root, ledger)
         from . import render
         render.render_all(root, ledger)

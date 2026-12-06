@@ -5,7 +5,7 @@ import os
 import re
 import sys
 
-from . import dedupe, expiry, guards, pending, redact, render, scope, store
+from . import dedupe, lessons, expiry, guards, pending, redact, render, scope, store
 
 RULE_TYPES = ("decision", "lesson", "guard", "preference")
 
@@ -136,6 +136,33 @@ def insert_rule(root, ledger, rule, allow_supersede=True, replaces=None, out=pri
     return report
 
 
+def rewrite_lines_for(root, rule, text, why, who, hits):
+    """Rewrite instruction lines this rule clearly replaces, in place. Returns [(file, line, old, new)]."""
+    done = []
+    for h in hits:
+        if not dedupe.confident_replacement(text, h["text"]):
+            continue
+        new = dedupe.rewrite_line(root, h["file"], h["line"], h["text"], text, why, who, rule["when"])
+        if new is None:
+            continue
+        done.append((h["file"], h["line"], h["text"], new))
+        store.add_history(rule, "rewrote-line", "%s:%d: %s" % (h["file"], h["line"], redact.redact(h["text"], root)))
+    if done:
+        rule["rewrote"] = ["%s:%d" % (d[0], d[1]) for d in done]
+    return done
+
+
+def path_guard(root, text, quote=""):
+    """'Do not hand-edit app/generated' -> a block-mode forbid_path guard, so Claude need not remember --forbid-path."""
+    glob = guards.path_prohibition(text, root) or guards.path_prohibition(quote, root)
+    if not glob:
+        return None
+    alt = guards._alternative_in(text, "")
+    msg = ("Do not edit `%s` by hand. Use `%s` instead." % (glob, alt)) if alt else \
+        ("Do not edit `%s`: %s" % (glob, text))
+    return {"forbid_command": "", "forbid_path": glob, "mode": "block", "message": msg}
+
+
 def cmd_add(args, root):
     text = (args.text or "").strip()
     why = (args.why or "").strip()
@@ -153,6 +180,7 @@ def cmd_add(args, root):
         if val and redact.redact(val, root) != val:
             notes.append(label)
     text, why = redact.redact(text, root), redact.redact(why, root)
+    text, why = dedupe.strip_relative_time(text), dedupe.strip_relative_time(why) or why
     quote = redact.redact((args.quote or "").strip(), root)[:300]
     who = redact.redact((args.who or "").strip(), root) or store.git_user(root)
     if args.type not in RULE_TYPES:
@@ -167,6 +195,8 @@ def cmd_add(args, root):
             raise CliError("--commands %r is not a valid regex: %s" % (c, e), 2)
     exp = _expiry_from_args(args)
     enf = _enforce_from_args(args)
+    if not enf:
+        enf = path_guard(root, text, quote)
     kind = args.source or ("prompt" if quote else "manual")
     with store.Lock(root):
         ledger = store.load(root)
@@ -209,6 +239,8 @@ def cmd_add(args, root):
             else:
                 report.append("WARNING: --replaces-line text was not found as an exact line in %s (outside the "
                               "managed block); nothing was removed." % target)
+        rewritten = [] if args.no_rewrite else rewrite_lines_for(root, rule, text, why, who, hits)
+        hits = [h for h in hits if not any(h["file"] == w[0] and h["line"] == w[1] for w in rewritten)]
         store.save(root, ledger)
         render.render_all(root, ledger)
     pending.clear(root)
@@ -222,6 +254,8 @@ def cmd_add(args, root):
         print("  note: secret-looking material in %s was redacted before saving." % ", ".join(notes))
     for r in report:
         print("  " + r)
+    for rel, no, old, new in rewritten:
+        print("  Rewrote %s:%d in place. Was: \"%s\" Now: \"%s\"" % (rel, no, _trim(old), _trim(new)))
     if removed:
         print("  Removed the old line from %s: %s" % (args.in_file or "CLAUDE.md", removed))
     for h in hits:
@@ -279,8 +313,12 @@ def save_lesson(root, failed, works, why, who=None, quote="", paths=None, tasks=
         text = "Do not run `%s`; run `%s` instead." % (_trim(failed_r, 90), _trim(works_r, 90))
     enf = None
     if block or warn:
-        enf = {"forbid_command": guards.exact_regex(failed_r), "forbid_path": "",
-               "mode": "block" if block and not warn else "warn", "message": "Use `%s` instead." % works_r}
+        rx = guards.exact_regex(failed_r)
+        # Safety net: never forbid something the working command also matches.
+        if not any(re.search(rx, sg) for sg in scope.command_segments(works_r)) and \
+                not any(re.search(rx, sg) for sg in lessons.segments(works_r)):
+            enf = {"forbid_command": rx, "forbid_path": "", "works": works_r,
+                   "mode": "block" if block and not warn else "warn", "message": "Use `%s` instead." % works_r}
     who = redact.redact((who or "").strip(), root) or "Claude"
     with store.Lock(root):
         ledger = store.load(root)
@@ -309,6 +347,8 @@ def cmd_learn(args, root):
     if not why:
         raise CliError("nsit learn: refusing to record a lesson without --why (why does the failed command fail "
                        "here, and why does the other one work?).", 2)
+    fix = lessons.classify_fix(failed, works, [])
+    failed = lessons.core(failed) or failed
     failed_r = redact.redact(failed, root)
     quote = redact.redact((args.quote or "").strip(), root)
     if not quote:
@@ -316,9 +356,13 @@ def cmd_learn(args, root):
             if rec.get("command") == failed_r or failed_r.startswith(rec.get("command", "\0")):
                 quote = "`%s` failed: %s" % (_trim(failed_r, 80), rec.get("error") or "error")
                 break
+    kind, step = "replace", ""
+    if fix:  # same command plus a setting or a step: it is not wrong, so it must never be blocked
+        kind, step, works = fix
     rule, report = save_lesson(root, failed, works, why, who=args.who, quote=quote, paths=split_csv(args.paths),
                                tasks=split_csv(args.tasks), commands=args.commands,
-                               block=not (args.warn or args.no_block), warn=args.warn, allow_supersede=not args.new)
+                               block=not (args.warn or args.no_block), warn=args.warn, allow_supersede=not args.new,
+                               kind=kind, step=step)
     pending.clear(root)
     print("Recorded lesson %s [%s]: \"%s\"" % (rule["id"], scope.describe_scope(rule), rule["text"]))
     if rule.get("enforce"):
@@ -490,6 +534,10 @@ def cmd_tidy(args, root):
         print("CLAUDE.md looks tidy.")
     for f in uniq:
         print(f)
+    if args.apply:
+        from . import docfix
+        for m in docfix.apply(root):
+            print(m)
     if args.apply and removable:
         done = 0
         for rel, text in removable:
@@ -550,6 +598,7 @@ def build_parser():
     a.add_argument("--replaces-line")
     a.add_argument("--in", dest="in_file")
     a.add_argument("--new", action="store_true", help="do not supersede overlapping rules")
+    a.add_argument("--no-rewrite", action="store_true", help="do not rewrite CLAUDE.md lines this rule replaces")
     a.set_defaults(fn=cmd_add)
     l = sub.add_parser("learn", help="record what works after a failure")
     l.add_argument("--failed")

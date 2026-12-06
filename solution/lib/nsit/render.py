@@ -42,6 +42,8 @@ def _is_lesson_line(r):
 
 def _already_said(outside_lines, r):
     from . import dedupe
+    if r.get("rewrote"):
+        return True  # the rule was written into the person's own line, in place
     rt = dedupe.tokset(r.get("text", ""))
     if len(rt) < 2:
         return False
@@ -133,12 +135,44 @@ def rule_filename(r):
     return "nsit-%s.md" % re.sub(r"[^a-z0-9\-]", "-", slug.lower())
 
 
+def _root_claude_md_lines(root):
+    out = []
+    for name in ("CLAUDE.md", "CLAUDE.local.md", os.path.join(".claude", "CLAUDE.md")):
+        try:
+            with open(os.path.join(root, name), "r", encoding="utf-8") as f:
+                text = f.read()
+        except (OSError, UnicodeDecodeError):
+            continue
+        before, _, after = _split_block(text)
+        out += [l for l in (before + after).split("\n") if l.strip() and not l.startswith("#")]
+    return out
+
+
+def said_in_claude_md(lines, r):
+    """True when the person's own CLAUDE.md line already carries this rule, so it needs no second copy."""
+    from . import dedupe
+    if _already_said(lines, r):
+        return True
+    rt = dedupe.tokset(r.get("text", ""))
+    if len(rt) >= 2 and any(dedupe.soft_jaccard(rt, dedupe.tokset(l)) >= 0.5 for l in lines):
+        return True
+    globs = list(scope.scope_of(r)[0]) + [(r.get("enforce") or {}).get("forbid_path") or ""]
+    for g in globs:
+        base = g.replace("/**", "").rstrip("*/").lower()
+        if base and "/" in base and any(base in l.lower() and dedupe.NEG_RE.search(l) for l in lines):
+            return True
+    return False
+
+
 def render_rules_files(root, ledger):
     rd = os.path.join(root, ".claude", "rules")
     wanted = {}
+    said = _root_claude_md_lines(root)
     for r in sorted(store.active_rules(ledger), key=lambda r: r.get("id")):
         paths = scope.scope_of(r)[0]
         if not paths:
+            continue
+        if said and (r.get("source") or {}).get("kind") != "claude-md" and said_in_claude_md(said, r):
             continue
         body = ["---", "paths:"] + ["  - %s" % _yaml_quote(p) for p in paths] + ["---", "",
                 "# Project rule (kept by never-say-it-twice)", "", rule_line(r), ""]
@@ -215,13 +249,29 @@ def rules_md(ledger):
     rules = ledger["rules"]
     if not rules:
         lines += ["No rules recorded yet.", ""]
-    for st in STATUS_ORDER:
-        group = sorted([r for r in rules if r.get("status") == st], key=lambda r: (r.get("when") or "", r.get("id")))
-        if not group:
-            continue
-        lines += ["## %s (%d)" % (st.capitalize(), len(group)), ""]
-        for r in group:
+    active = sorted([r for r in rules if r.get("status") == "active"], key=lambda r: (r.get("when") or "", r.get("id")))
+    if active:
+        lines += ["## Active (%d)" % len(active), ""]
+        for r in active:
             lines += _rule_section(r)
+    past = sorted([r for r in rules if r.get("status") in STATUS_ORDER and r.get("status") != "active"],
+                  key=lambda r: (STATUS_ORDER.index(r.get("status")), r.get("when") or "", r.get("id")))
+    if past:
+        lines += ["## History (%d)" % len(past), "",
+                  "Rules that no longer apply. Full detail is in `.claude/nsit/ledger.json`.", ""]
+        for r in past:
+            why = _one(r.get("status_reason"), 120)
+            by = (", by %s" % r["superseded_by"]) if r.get("superseded_by") and r["superseded_by"] not in why else ""
+            lines.append("- %s: %s (%s%s%s)" % (r.get("id"), _one(r.get("text"), 100), r.get("status"),
+                                                (": " + why) if why else "", by))
+        lines.append("")
+    changes = ledger.get("doc_changes") or []
+    if changes:
+        lines += ["## Changes made to instruction files (%d)" % len(changes), ""]
+        for ch in changes:
+            lines.append("- %s %s:%s %s: `%s` -> `%s`" % ((ch.get("at") or "")[:10], ch.get("file"), ch.get("line"),
+                                                         ch.get("kind"), ch.get("old"), ch.get("new")))
+        lines.append("")
     others = [r for r in rules if r.get("status") not in STATUS_ORDER]
     if others:
         lines += ["## Other (%d)" % len(others), ""]
@@ -233,7 +283,7 @@ def rules_md(ledger):
 def render_all(root, ledger):
     """Render everything. Returns dict of which outputs changed."""
     res = {}
-    if ledger["rules"] or os.path.exists(store.rules_md_path(root)):
+    if ledger["rules"] or ledger.get("doc_changes") or os.path.exists(store.rules_md_path(root)):
         from . import redact
         res["rules_md"] = store.write_if_changed(store.rules_md_path(root), redact.redact(rules_md(ledger), root))
     res["claude_md"] = render_claude_md(root, ledger)

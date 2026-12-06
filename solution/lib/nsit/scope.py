@@ -158,6 +158,8 @@ def split_segments(command):
         elif c in ";\n":
             segs.append("".join(cur))
             cur = []
+        elif c == "&" and ((cur and cur[-1] == ">") or s[i + 1:i + 2] == ">"):
+            cur.append(c)  # part of a redirect: 2>&1 or &>file
         elif c in "&|":
             segs.append("".join(cur))
             cur = []

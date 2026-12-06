@@ -11,6 +11,8 @@ _STRONG_DECISION = [
     r"\bwe(?:'ll| will) (?:use|go with|stick with|keep|always|never|not)\b",
     r"\b(?:the )?(?:rule|policy|convention|decision) (?:is|:)", r"\brule:", r"\bpolicy:",
     r"\b\w[\w' ]{0,30}? and i (?:agreed|decided|settled)\b",
+    r"\b(?:we|i)(?:'ve| have)? (?:moved|switched|migrated|changed|went) (?:over )?from\b",
+    r"\b(?:we|i) no longer (?:use|run|write|need)\b",
 ]
 _DECISION = [
     r"\balways\b", r"\bnever\b", r"\bnot ever\b",

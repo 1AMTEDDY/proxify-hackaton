@@ -119,7 +119,7 @@ class SupersedeTests(RepoCase):
         md = read(self.root, "CLAUDE.md")
         self.assertIn("pnpm", md)
         self.assertNotIn("Use npm for installs", md)
-        self.assertIn("Superseded", read(self.root, ".claude/nsit/RULES.md"))
+        self.assertIn("(superseded:", read(self.root, ".claude/nsit/RULES.md"))
 
     def test_same_forbid_pattern_supersedes(self):
         self.add_ok("--text", "Never install packages with npm", "--why", "a", "--forbid-cmd", "^npm i")

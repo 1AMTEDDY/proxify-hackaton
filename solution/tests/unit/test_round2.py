@@ -415,7 +415,8 @@ class R9BarePathTests(RepoCase):
 
     def test_session_start_reports_it(self):
         rc, parsed, out, err = session_start(self.root)
-        self.assertIn("moved to settings/app.yml?", ctx(parsed))
+        self.assertIn("config/app.yml -> settings/app.yml", ctx(parsed))  # one clear new place: fixed in place
+        self.assertIn("docs/deploy/notes.md", ctx(parsed))  # no candidate: still reported
 
 
 class R10NoiseTests(RepoCase):

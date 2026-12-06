@@ -48,7 +48,8 @@ class BranchMergedTests(RepoCase):
         # removed from renders
         self.assertFalse(os.path.exists(os.path.join(self.root, ".claude/rules")))
         md = read(self.root, ".claude/nsit/RULES.md")
-        self.assertIn("## Expired (1)", md)
+        self.assertIn("## History (1)", md)
+        self.assertIn("(expired: branch redesign merged", md)
 
     def test_fast_forward_merge_ends_rule(self):
         self.add_ok("--text", "Freeze the billing module", "--why", "audit", "--until-merged", "audit-fixes")
