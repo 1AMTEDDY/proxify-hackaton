@@ -70,8 +70,10 @@ class PromptHookTests(RepoCase):
     def test_correction_suggests_block(self):
         rc, parsed, out, err = prompt(self.root, "I told you not to use `npm install`, we use pnpm")
         c = ctx(parsed)
-        self.assertIn("--forbid-cmd", c)
-        self.assertIn("--block", c)
+        self.assertIn("Saved draft", c)
+        d = [r for r in ledger(self.root)["rules"] if r.get("draft")][0]
+        self.assertEqual(d["enforce"]["mode"], "block")  # a correction goes straight to block
+        self.assertRegex("npm install x", d["enforce"]["forbid_command"])
 
 
 class StopHookTests(RepoCase):

@@ -30,6 +30,8 @@ nsit add --text "<short imperative>" --why "<reason>" --who "<name>" --quote "<t
 - expiry: any "until", "for now", "before", "after" is an expiry. Pick the matching `--until-*` flag. Use `--while-file` when the rule only holds while a file exists.
 - anchors: files or folders the rule depends on. If they all disappear, the rule is flagged stale.
 
+The hooks may already have saved a draft from the person's words ("Saved draft <id>"). Do not add a second rule. Refine the draft: pass `--replaces <id>` with the exact text, a real reason, the right scope and expiry. If the draft was not a lasting rule, run `nsit retire <id> --reason "..."`.
+
 ## 2. Check for an older rule first
 
 Run `nsit list --json` and look for the same topic. If one exists, pass `--replaces <id>`. If the new rule just overlaps, `add` supersedes the old one on its own. Use `--new` only when both really should stay.
@@ -56,6 +58,8 @@ nsit learn --failed "<command that failed>" --works "<command that works>" --why
 ```
 
 Do it as soon as the fix works, not at the end of the session. Say why it failed (wrong version, missing flag, other directory), not just what to type.
+
+`learn` blocks the exact failed command by default, and the deny message names the working command. Use `--warn` to warn first or `--no-block` for a reminder only. The hooks may have saved a lesson draft already. If so, run `nsit learn` with the same commands and a better `--why`. It replaces the draft.
 
 ## 5. No secrets
 

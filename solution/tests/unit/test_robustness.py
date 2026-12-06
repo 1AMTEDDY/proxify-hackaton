@@ -230,7 +230,7 @@ class PlatformTests(unittest.TestCase):
                     self.assertEqual(h["timeout"], 10)
                     self.assertRegex(h["command"], r'^python3 "\$\{CLAUDE_PLUGIN_ROOT\}/bin/nsit" hook [a-z\-]+$')
         self.assertIn("Bash", cfg["PreToolUse"][0]["matcher"])
-        self.assertEqual(cfg["PostToolUse"][0]["matcher"], "Bash")
+        self.assertEqual(cfg["PostToolUse"][0]["matcher"], "Bash|Edit|Write|MultiEdit")
         self.assertEqual(cfg["PostToolUseFailure"][0]["matcher"], "Bash")
 
     def test_every_hook_command_in_hooks_json_runs(self):

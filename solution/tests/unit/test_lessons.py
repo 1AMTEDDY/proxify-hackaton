@@ -20,7 +20,8 @@ class FailureTests(RepoCase):
         recs = self.failures()
         self.assertEqual(recs[0]["command"], "npm test")
         self.assertEqual(recs[0]["exit"], 127)
-        self.assertIn("jest: not found", recs[0]["error"])
+        self.assertEqual(recs[0]["error"], "not found")  # a class label, never raw output
+        self.assertNotIn("jest", json.dumps(recs[0]))
 
     def test_nudge_only_once_per_command_but_always_logged(self):
         post_fail(self.root, "npm test", "Exit code 1\nboom")
@@ -39,8 +40,12 @@ class FailureTests(RepoCase):
         post_fail(self.root, "python script.py", "Exit code 127\npython: command not found")
         rc, parsed, out, err = post_ok(self.root, "python3 script.py")
         c = ctx(parsed)
-        self.assertIn("worked after an earlier failure", c)
+        self.assertIn("Saved lesson draft", c)
         self.assertIn("nsit learn --failed 'python script.py' --works 'python3 script.py'", c)
+        les = [r for r in ledger(self.root)["rules"] if r["type"] == "lesson"][0]
+        self.assertTrue(les["draft"])
+        self.assertEqual(les["enforce"]["mode"], "block")
+        self.assertIn("python3 script.py", les["enforce"]["message"])
         # stop hook then blocks once for the lesson
         rc, parsed, out, err = stop(self.root)
         self.assertEqual(parsed["decision"], "block")
@@ -56,7 +61,7 @@ class FailureTests(RepoCase):
     def test_success_after_failure_only_nudges_once(self):
         post_fail(self.root, "npm test", "Exit code 1\nboom")
         rc, parsed, out, err = post_ok(self.root, "pnpm test")
-        self.assertIn("worked after", ctx(parsed))
+        self.assertIn("Saved lesson draft", ctx(parsed))
         rc, parsed, out, err = post_ok(self.root, "pnpm test")
         self.assertEqual(out.strip(), "")
 
@@ -72,10 +77,12 @@ class FailureTests(RepoCase):
         self.assertEqual(rc, 0, err)
         r = [r for r in ledger(self.root)["rules"] if r["type"] == "lesson"][0]
         self.assertEqual(r["source"]["kind"], "failure")
-        self.assertIn("jest: not found", r["source"]["quote"])
+        self.assertIn("`npm test` failed: not found", r["source"]["quote"])
         self.assertEqual(r["scope"]["commands"], [r"^npm\s+test\b"])
         self.assertIn("pnpm test", r["text"])
-        self.assertFalse(os.path.exists(os.path.join(self.root, "CLAUDE.md")))
+        md = read(self.root, "CLAUDE.md")
+        self.assertIn("### How this project really works", md)
+        self.assertIn("pnpm test", md)
         rc, parsed, out, err = pre_bash(self.root, "npm test -- --watch", session="next-session")
         c = ctx(parsed)
         self.assertIn("pnpm test", c)

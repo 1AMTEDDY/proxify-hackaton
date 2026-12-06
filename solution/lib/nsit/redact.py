@@ -34,6 +34,13 @@ _KV_RE = re.compile(
     """
 )
 
+# "the password is hunter2" / "key: Zx81..." prose shapes
+_SAYS_RE = re.compile(r"(?i)\b((?:pass(?:word|wd|phrase)|secret|token|api[ _-]?key|access[ _-]?key|private[ _-]?key|key)"
+                      r"\s*(?:is|was|=|:)\s*)([^\s\"',;]{4,})")
+
+# curl -u user:pass / --user user:pass
+_USERPASS_RE = re.compile(r"((?:^|\s)(?:-u|--user)[ =]['\"]?[^\s:'\"]+:)([^\s'\"]{3,})")
+
 _HEX_RE = re.compile(r"(?<![A-Za-z0-9])[0-9a-fA-F]{32,}(?![A-Za-z0-9])")
 _B64_RE = re.compile(r"(?<![A-Za-z0-9+/_=\-])[A-Za-z0-9+/_\-=]{32,}(?![A-Za-z0-9+/_=\-])")
 
@@ -114,6 +121,17 @@ def redact(text, root=None, extra=()):
         return m.group(1) + PLACEHOLDER
 
     out = _KV_RE.sub(_kv, out)
+
+    def _says(m):
+        val = m.group(2)
+        if PLACEHOLDER in val:
+            return m.group(0)
+        if re.search(r"[0-9!@#$%^&*_\-]", val) or len(val) >= 12:
+            return m.group(1) + PLACEHOLDER
+        return m.group(0)
+
+    out = _SAYS_RE.sub(_says, out)
+    out = _USERPASS_RE.sub(lambda m: m.group(1) + PLACEHOLDER, out)
     out = _HEX_RE.sub(PLACEHOLDER, out)
     out = _B64_RE.sub(lambda m: PLACEHOLDER if _is_high_entropy(m.group(0)) else m.group(0), out)
     return out

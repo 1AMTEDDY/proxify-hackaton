@@ -6,7 +6,7 @@ from . import expiry, scope, store
 
 BEGIN, END = expiry.BEGIN, expiry.END
 HEADER = "## Project memory (kept by never-say-it-twice)"
-BLOCK_CAP = 25
+BLOCK_CAP = 15
 STATUS_ORDER = ["active", "expired", "stale", "superseded", "retired"]
 
 
@@ -35,18 +35,46 @@ def rule_line(r):
     return "- %s (%s) [%s]" % (_one(r.get("text")), "; ".join(meta), r.get("id"))
 
 
-def managed_block(ledger):
-    rules = [r for r in store.active_rules(ledger)
-             if scope.is_global(r) and (r.get("source") or {}).get("kind") != "claude-md"]
-    rules = sorted(rules, key=lambda r: (r.get("when") or "", r.get("id")))
-    if not rules:
+def _is_lesson_line(r):
+    p, t, c = scope.scope_of(r)
+    return r.get("type") == "lesson" and not p and not t and bool(c)
+
+
+def _already_said(outside_lines, r):
+    from . import dedupe
+    rt = dedupe.tokset(r.get("text", ""))
+    if len(rt) < 2:
+        return False
+    return any(dedupe.jaccard(rt, dedupe.tokset(l)) >= 0.7 for l in outside_lines)
+
+
+def managed_block(ledger, outside_lines=()):
+    cands = [r for r in store.active_rules(ledger)
+             if (r.get("source") or {}).get("kind") != "claude-md"
+             and (scope.is_global(r) or _is_lesson_line(r))
+             and not _already_said(outside_lines, r)]
+    # newest and most-violated first when we have to cut
+    ranked = sorted(cands, key=lambda r: (-int(r.get("violations") or 0), r.get("when") or "", r.get("id")),
+                    reverse=False)
+    ranked = sorted(ranked, key=lambda r: (int(r.get("violations") or 0), r.get("when") or ""), reverse=True)
+    keep = ranked[:BLOCK_CAP]
+    if not keep:
         return ""
+    keep_ids = set(r["id"] for r in keep)
+    glob = sorted([r for r in cands if r["id"] in keep_ids and not _is_lesson_line(r)],
+                  key=lambda r: (r.get("when") or "", r.get("id")))
+    lessons = sorted([r for r in cands if r["id"] in keep_ids and _is_lesson_line(r)],
+                     key=lambda r: (r.get("when") or "", r.get("id")))
     lines = [BEGIN, HEADER,
              "Full list with sources and history: .claude/nsit/RULES.md. Scoped rules load only where they apply."]
-    for r in rules[:BLOCK_CAP]:
+    for r in glob:
         lines.append(rule_line(r))
-    if len(rules) > BLOCK_CAP:
-        lines.append("- ... %d more global rules in .claude/nsit/RULES.md" % (len(rules) - BLOCK_CAP))
+    if lessons:
+        lines.append("### How this project really works")
+        for r in lessons:
+            lines.append(rule_line(r))
+    if len(cands) > len(keep):
+        lines.append("- ... %d more in .claude/nsit/RULES.md" % (len(cands) - len(keep)))
     lines.append(END)
     return "\n".join(lines)
 
@@ -63,7 +91,6 @@ def _split_block(text):
 def render_claude_md(root, ledger):
     """Returns (changed: bool). Creates/updates/removes only the managed block."""
     path = os.path.join(root, "CLAUDE.md")
-    block = managed_block(ledger)
     try:
         with open(path, "r", encoding="utf-8") as f:
             text = f.read()
@@ -71,6 +98,8 @@ def render_claude_md(root, ledger):
     except (OSError, UnicodeDecodeError):
         text, exists = "", False
     before, old, after = _split_block(text)
+    outside = [l for l in (before + after).split("\n") if l.strip() and not l.startswith("#")]
+    block = managed_block(ledger, outside)
     if block:
         if old is not None:
             new = before + block + after
@@ -164,6 +193,8 @@ def _rule_section(r):
         out.append("- **Enforcement:** %s" % "; ".join(bits))
     else:
         out.append("- **Enforcement:** none (reminder only)")
+    if r.get("draft"):
+        out.append("- **Draft:** yes (saved automatically from the person's words; refine with `nsit add --replaces`)")
     out.append("- **Violations:** %d" % int(r.get("violations") or 0))
     if r.get("status") != "active":
         out.append("- **Status:** %s - %s" % (r.get("status"), _one(r.get("status_reason"))))

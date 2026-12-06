@@ -17,10 +17,49 @@ _INSTEAD_RE = re.compile(r"(?i)\b(?:use|run|prefer|using)\s+`([^`\n]+)`\s*(?:,\s
 _NOT_RE = re.compile(r"(?i)\buse\s+`([^`\n]+)`\s*,?\s*(?:but\s+)?(?:not|never)\s+`([^`\n]+)`")
 
 
+_FLAG_ALIASES = {"--force": "f", "--recursive": "r", "--verbose": "v", "--yes": "y"}
+
+
 def command_regex(cmd):
-    """Escaped, segment-anchored regex for a literal command like `git push --force`."""
+    """Segment-anchored regex for a literal command like `git push --force`.
+
+    Leading words stay in order; flags may come anywhere after them (and `--force` also matches `-f`).
+    """
     toks = cmd.split()
-    return "^" + r"\s+".join(re.escape(t) for t in toks) + r"(?=\s|$)"
+    words, flags = [], []
+    for t in toks:
+        (flags if t.startswith("-") and not words == [] else words).append(t)
+    if not words:
+        words, flags = toks, []
+    look = ""
+    for f in flags:
+        letter = _FLAG_ALIASES.get(f)
+        if f.startswith("--") and "=" not in f:
+            alts = [re.escape(f)]
+            if letter:
+                alts.append(r"-[A-Za-z]*%s[A-Za-z]*" % letter)
+            look += r"(?=.*\s(?:%s)(?:\s|=|$))" % "|".join(alts)
+        elif re.match(r"^-[A-Za-z]{1,6}$", f):
+            for ch in f[1:]:
+                look += r"(?=.*\s-[A-Za-z]*%s[A-Za-z]*(?:\s|$))" % ch
+        else:
+            look += r"(?=.*\s%s(?:\s|$))" % re.escape(f)
+    return "^" + look + r"\s+".join(re.escape(t) for t in words) + r"(?=\s|$)"
+
+
+def exact_regex(cmd):
+    """Regex matching exactly this command line (whitespace-flexible), nothing longer."""
+    return "^" + r"\s+".join(re.escape(t) for t in cmd.split()) + r"\s*$"
+
+
+def _alternative_in(clean, cmd):
+    """'We use pnpm.' / 'use pnpm install instead' next to a prohibition -> 'pnpm'."""
+    for m in re.finditer(r"(?i)\b(?:we use|use|using|prefer|run)\s+`?([A-Za-z][\w.\-]*(?: [\w.\-]+){0,2})`?", clean):
+        alt = m.group(1).strip().rstrip(".,;:")
+        if alt.split()[0].lower() not in ("the", "a", "an", "this", "that", "it", "any", "only", "caution", "care") \
+                and alt != cmd:
+            return alt
+    return None
 
 
 def _looks_like_command(cmd, verb_is_run):
@@ -91,6 +130,7 @@ def import_claude_md_guards(root, ledger):
     for pat, (rel, no, clean, cmd, alt) in sorted(present.items()):
         if pat in by_pat:
             continue
+        alt = alt or _alternative_in(clean, cmd)
         msg = ("Use `%s` instead of `%s`." % (alt, cmd)) if alt else ("Do not run `%s`; follow the rule in %s." % (cmd, rel))
         rule = {
             "id": store.new_id(ledger, clean),
@@ -103,7 +143,7 @@ def import_claude_md_guards(root, ledger):
             "scope": {"paths": [], "tasks": [], "commands": []},
             "expires": None,
             "anchors": [],
-            "enforce": {"forbid_command": pat, "forbid_path": "", "mode": "warn", "message": msg},
+            "enforce": {"forbid_command": pat, "forbid_path": "", "mode": "block", "message": msg},
             "violations": 0,
             "status": "active",
             "status_reason": "",

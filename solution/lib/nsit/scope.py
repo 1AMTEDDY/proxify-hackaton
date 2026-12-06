@@ -182,8 +182,77 @@ def normalize_segment(seg):
     return out.strip() or s
 
 
-def command_segments(command):
-    return [normalize_segment(s) for s in split_segments(command)]
+_SHELL_C_RE = re.compile(r"^(?:env\s+)?(?:/\S*/)?(?:bash|sh|zsh|dash|ksh)\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*c\s+(.+)$", re.S)
+_EVAL_RE = re.compile(r"^eval\s+(.+)$", re.S)
+_SUBST_RE = re.compile(r"\$\(([^()]*)\)|`([^`]*)`")
+
+
+def _unquote(arg):
+    try:
+        parts = shlex.split(arg)
+    except ValueError:
+        return arg.strip("\"'")
+    return parts[0] if parts else ""
+
+
+def command_segments(command, _depth=0):
+    """Normalized segments, unwrapping `bash -c "..."`, `eval "..."` and simple $(...) substitutions."""
+    out = []
+    for raw in split_segments(command):
+        seg = normalize_segment(raw)
+        out.append(seg)
+        if _depth >= 3:
+            continue
+        m = _SHELL_C_RE.match(seg) or _EVAL_RE.match(seg)
+        if m:
+            inner = _unquote(m.group(1))
+            if inner:
+                out.extend(command_segments(inner, _depth + 1))
+        for sm in _SUBST_RE.finditer(raw):
+            inner = sm.group(1) or sm.group(2)
+            if inner and inner.strip():
+                out.extend(command_segments(inner, _depth + 1))
+    return out
+
+
+def is_pure_nsit(command):
+    """True only when the whole command is one nsit invocation: `nsit ...`, `<path>/bin/nsit ...`, optionally
+    prefixed with python3, and no shell operators, substitutions, redirects or newlines outside single quotes."""
+    cmd = (command or "").strip()
+    if not cmd:
+        return False
+    quote = None
+    i = 0
+    while i < len(cmd):
+        c = cmd[i]
+        if quote == "'":
+            if c == "'":
+                quote = None
+        elif quote == '"':
+            if c == "\\" and i + 1 < len(cmd):
+                i += 1
+            elif c == '"':
+                quote = None
+            elif c in "$`":
+                return False
+        else:
+            if c == "'" or c == '"':
+                quote = c
+            elif c in ";&|`$(){}<>\n\r!\\" or c == "#" and (i == 0 or cmd[i - 1] in " \t"):
+                return False
+        i += 1
+    if quote:
+        return False
+    try:
+        toks = shlex.split(cmd)
+    except ValueError:
+        return False
+    if toks and toks[0] in ("python3", "python"):
+        toks = toks[1:]
+    if not toks:
+        return False
+    first = toks[0]
+    return first == "nsit" or first.endswith("/bin/nsit")
 
 
 def match_command(rule, command):

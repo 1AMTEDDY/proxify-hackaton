@@ -125,8 +125,12 @@ def find_overlaps(ledger, new):
                 js = jaccard(nsub, subject_tokens(r.get("text", "")))
                 if pa and pb and pa != pb and js >= 0.34:
                     reason = "same subject, opposite polarity"
+        if not reason and r.get("draft"):
+            q = (r.get("source") or {}).get("quote", "")
+            if jaccard(ntok, tokset(q)) >= 0.4 or jaccard(ntok, tokset(r.get("text", ""))) >= 0.34:
+                reason = "refines the auto-saved draft"
         if reason:
-            out.append((r, reason, covers(new, r)))
+            out.append((r, reason, covers(new, r) or bool(r.get("draft"))))
     return out
 
 

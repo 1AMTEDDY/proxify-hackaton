@@ -192,6 +192,8 @@ def cmd_add(args, root):
                 scope.glob_match(g, f) for g in paths for f in expiry.walk_files(root)[0]):
             rule["paths_seen"] = True
         store.add_history(rule, "created", "recorded by %s" % who)
+        if exp and exp.get("kind") == "branch-merged":
+            expiry.snapshot_branch(root, exp)
         report = insert_rule(root, ledger, rule, allow_supersede=not args.new,
                              replaces=(args.replaces or []))
         # CLAUDE.md / rules lines outside the managed block that overlap
@@ -233,6 +235,60 @@ def _trim(t, n=100):
     return t if len(t) <= n else t[:n - 3] + "..."
 
 
+def error_class(text):
+    """Short label for a failure (never raw output, which could hold secrets)."""
+    t = (text or "").lower()
+    for pat, label in (("command not found", "command not found"), ("not found", "not found"),
+                       ("no such file", "no such file"), ("permission denied", "permission denied"),
+                       ("cannot find module", "missing module"), ("modulenotfounderror", "missing python module"),
+                       ("no module named", "missing python module"), ("importerror", "import error"),
+                       ("syntaxerror", "syntax error"), ("timed out", "timed out"), ("econnrefused", "connection refused"),
+                       ("connection refused", "connection refused"), ("unauthorized", "unauthorized"),
+                       ("401", "unauthorized"), ("403", "forbidden"), ("404", "not found"), ("out of memory", "out of memory"),
+                       ("conflict", "conflict"), ("lockfile", "lockfile mismatch"), ("version", "version mismatch"),
+                       ("test", "tests failed"), ("error", "error")):
+        if pat in t:
+            return label
+    return "failed"
+
+
+def save_lesson(root, failed, works, why, who=None, quote="", paths=None, tasks=None, commands=None,
+                block=True, warn=False, draft=False, allow_supersede=True):
+    """Create a lesson rule for a failed command and the command that works. Returns (rule, report lines)."""
+    failed_r, works_r = redact.redact(failed.strip(), root), redact.redact(works.strip(), root)
+    toks = failed_r.split()
+    head = re.escape(toks[0]) if toks else ""
+    if len(toks) > 1 and re.match(r"^[a-z][a-z0-9_\-]*$", toks[1]):
+        regex = "^%s\\s+%s\\b" % (head, re.escape(toks[1]))
+    else:
+        regex = "^%s\\b" % head
+    cmds = [c for c in (commands or []) if c.strip()] or [regex]
+    text = "Do not run `%s`; run `%s` instead." % (_trim(failed_r, 90), _trim(works_r, 90))
+    enf = None
+    if block or warn:
+        enf = {"forbid_command": guards.exact_regex(failed_r), "forbid_path": "",
+               "mode": "block" if block and not warn else "warn", "message": "Use `%s` instead." % works_r}
+    who = redact.redact((who or "").strip(), root) or store.git_user(root)
+    with store.Lock(root):
+        ledger = store.load(root)
+        rule = {
+            "id": store.new_id(ledger, text), "type": "lesson", "text": text, "why": redact.redact(why, root),
+            "who": who, "when": store.now_iso(),
+            "source": {"kind": "failure", "quote": redact.redact(quote, root)[:300], "session": current_session(root)},
+            "scope": {"paths": clean_paths(paths or []), "tasks": list(tasks or []), "commands": cmds},
+            "expires": None, "anchors": [], "enforce": enf, "violations": 0, "status": "active",
+            "status_reason": "", "superseded_by": None, "history": [],
+        }
+        if draft:
+            rule["draft"] = True
+        store.add_history(rule, "created", "%s from a failed command, recorded by %s" %
+                          ("auto-saved draft" if draft else "learned", who))
+        report = insert_rule(root, ledger, rule, allow_supersede=allow_supersede)
+        store.save(root, ledger)
+        render.render_all(root, ledger)
+    return rule, report
+
+
 def cmd_learn(args, root):
     failed, works, why = (args.failed or "").strip(), (args.works or "").strip(), (args.why or "").strip()
     if not failed or not works:
@@ -240,42 +296,21 @@ def cmd_learn(args, root):
     if not why:
         raise CliError("nsit learn: refusing to record a lesson without --why (why does the failed command fail "
                        "here, and why does the other one work?).", 2)
-    failed_r, works_r = redact.redact(failed, root), redact.redact(works, root)
-    toks = failed_r.split()
-    head = re.escape(toks[0]) if toks else ""
-    if len(toks) > 1 and re.match(r"^[a-z][a-z0-9_\-]*$", toks[1]):
-        regex = "^%s\\s+%s\\b" % (head, re.escape(toks[1]))
-    else:
-        regex = "^%s\\b" % head
-    commands = [c for c in (args.commands or []) if c.strip()] or [regex]
-    text = "Do not run `%s`; run `%s` instead." % (_trim(failed_r, 90), _trim(works_r, 90))
+    failed_r = redact.redact(failed, root)
     quote = redact.redact((args.quote or "").strip(), root)
     if not quote:
         for rec in reversed(store.read_jsonl(root, "failures.jsonl")):
             if rec.get("command") == failed_r or failed_r.startswith(rec.get("command", "\0")):
-                quote = (rec.get("error") or "")[:300]
+                quote = "`%s` failed: %s" % (_trim(failed_r, 80), rec.get("error") or "error")
                 break
-    who = redact.redact((args.who or "").strip(), root) or store.git_user(root)
-    enf = None
-    if args.block or args.warn:
-        enf = {"forbid_command": guards.command_regex(failed_r), "forbid_path": "",
-               "mode": "block" if args.block else "warn", "message": "Use `%s` instead." % works_r}
-    with store.Lock(root):
-        ledger = store.load(root)
-        rule = {
-            "id": store.new_id(ledger, text), "type": "lesson", "text": text, "why": redact.redact(why, root),
-            "who": who, "when": store.now_iso(),
-            "source": {"kind": "failure", "quote": quote[:300], "session": current_session(root)},
-            "scope": {"paths": clean_paths(split_csv(args.paths)), "tasks": split_csv(args.tasks), "commands": commands},
-            "expires": None, "anchors": [], "enforce": enf, "violations": 0, "status": "active",
-            "status_reason": "", "superseded_by": None, "history": [],
-        }
-        store.add_history(rule, "created", "learned from a failed command, recorded by %s" % who)
-        report = insert_rule(root, ledger, rule, allow_supersede=not args.new)
-        store.save(root, ledger)
-        render.render_all(root, ledger)
+    rule, report = save_lesson(root, failed, works, why, who=args.who, quote=quote, paths=split_csv(args.paths),
+                               tasks=split_csv(args.tasks), commands=args.commands,
+                               block=not (args.warn or args.no_block), warn=args.warn, allow_supersede=not args.new)
     pending.clear(root)
-    print("Recorded lesson %s [%s]: \"%s\"" % (rule["id"], scope.describe_scope(rule), text))
+    print("Recorded lesson %s [%s]: \"%s\"" % (rule["id"], scope.describe_scope(rule), rule["text"]))
+    if rule.get("enforce"):
+        print("  enforcement: %s the exact failed command; the deny message names `%s`" %
+              (rule["enforce"]["mode"], works))
     for r in report:
         print("  " + r)
     return 0
@@ -503,7 +538,8 @@ def build_parser():
     l.add_argument("--tasks", action="append")
     l.add_argument("--commands", action="append")
     l.add_argument("--block", action="store_true")
-    l.add_argument("--warn", action="store_true")
+    l.add_argument("--warn", action="store_true", help="warn first instead of blocking the failed command")
+    l.add_argument("--no-block", action="store_true", help="reminder only, never block")
     l.add_argument("--new", action="store_true")
     l.set_defaults(fn=cmd_learn)
     s = sub.add_parser("list")

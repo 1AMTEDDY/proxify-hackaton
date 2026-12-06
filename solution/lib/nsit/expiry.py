@@ -61,7 +61,43 @@ def _rev(root, ref):
     return out if rc == 0 else ""
 
 
-def check_branch_merged(root, branch):
+def branch_tip(root, branch):
+    """Tip sha of a local or origin branch, '' when it exists nowhere."""
+    return _rev(root, "refs/heads/" + branch) or _rev(root, "refs/remotes/origin/" + branch)
+
+
+def snapshot_branch(root, expires):
+    """Record the branch tip (and default tip) on a branch-merged expiry once the branch exists."""
+    if not expires or expires.get("kind") != "branch-merged" or expires.get("tip"):
+        return False
+    if not is_git_repo(root):
+        return False
+    tip = branch_tip(root, expires.get("value", ""))
+    if not tip:
+        return False
+    expires["tip"] = tip[:12]  # short: a full 40-hex sha would be redacted as a secret
+    expires["base"] = _rev(root, default_branch(root) or "HEAD")[:12]
+    return True
+
+
+def _mentions_merge(root, dflt, branch):
+    """sha of a commit on the default branch whose subject says this branch was merged (merge, PR or squash)."""
+    rc, out = git(root, "log", dflt, "-n", "400", "--format=%h%x09%s")
+    if rc != 0:
+        return ""
+    name = re.escape(branch)
+    word = r"(?<![\w.\-])%s(?![\w.\-])" % name
+    for line in out.splitlines():
+        sha, _, subj = line.partition("\t")
+        if not re.search(word, subj):
+            continue
+        if re.match(r"(?i)(merge|squash)", subj) or re.search(r"\(#\d+\)\s*$", subj) or \
+                re.search(r"(?i)pull request #\d+", subj):
+            return sha
+    return ""
+
+
+def check_branch_merged(root, branch, expires=None):
     """(ended, detail). True when the branch is merged into the default branch."""
     if not is_git_repo(root):
         return False, ""
@@ -71,22 +107,27 @@ def check_branch_merged(root, branch):
     dtip = _rev(root, dflt)
     if not dtip:
         return False, ""
-    # 1) a merge commit on the default branch that names the branch
-    rc, out = git(root, "log", dflt, "--merges", "-n", "1", "--format=%h", "-F", "--grep=" + branch)
-    if rc == 0 and out:
-        return True, "branch %s merged into %s at %s" % (branch, dflt, out.splitlines()[0])
-    # 2) the branch exists and is an ancestor of the default branch (and was used)
+    sha = _mentions_merge(root, dflt, branch)
+    if sha:
+        return True, "branch %s merged into %s at %s" % (branch, dflt, sha)
     for ref in ("refs/heads/" + branch, "refs/remotes/origin/" + branch):
         btip = _rev(root, ref)
         if not btip:
             continue
         if git(root, "merge-base", "--is-ancestor", btip, dtip)[0] != 0:
             continue
+        base = (expires or {}).get("base")
         if btip == dtip and not _branch_had_commits(root, ref):
             continue  # a fresh branch that still sits on the default tip is not merged
-        if btip != dtip and not _branch_had_commits(root, ref, default=True):
+        if btip != dtip and not _branch_had_commits(root, ref, default=True) and not (base and not btip.startswith(base)):
             continue
         return True, "branch %s merged into %s at %s" % (branch, dflt, btip[:7])
+    tip = (expires or {}).get("tip")
+    if tip and not branch_tip(root, branch):
+        if git(root, "merge-base", "--is-ancestor", tip, dtip)[0] == 0:
+            return True, "branch %s merged into %s at %s" % (branch, dflt, tip[:7])
+        return True, ("branch %s existed when the rule was made and is now gone from local and remote refs "
+                      "(deleted after merging into %s)" % (branch, dflt))
     return False, ""
 
 
@@ -182,7 +223,8 @@ def check_condition(root, expires):
         return False, ""
     kind, value = expires.get("kind"), str(expires.get("value") or "")
     if kind == "branch-merged":
-        return check_branch_merged(root, value)
+        snapshot_branch(root, expires)
+        return check_branch_merged(root, value, expires)
     if kind == "tag":
         return check_tag(root, value)
     if kind == "version":
@@ -399,6 +441,14 @@ def scan_stale_references(root):
                 prob = _path_problem(root, tok, have_basename)
                 if prob:
                     problems.append(prob)
+            bare = re.sub(r"`[^`\n]*`", " ", line)
+            for tok in bare.split():
+                tok = tok.strip(".,;:()\"'[]")
+                if "/" not in tok or tok in snippets or not _bare_path_like(tok):
+                    continue
+                prob = _path_problem(root, tok, have_basename)
+                if prob and prob not in problems:
+                    problems.append(prob)
             # explicit "<pm> run X" counts anywhere; bare "pnpm X" / "make X" only as code
             code_text = line if fence else " ; ".join(snippets)
             seen = set()
@@ -427,6 +477,44 @@ def scan_stale_references(root):
     return results
 
 
+_KNOWN_DIRS = set(["src", "lib", "app", "apps", "docs", "doc", "config", "configs", "scripts", "test", "tests", "spec",
+                   "public", "packages", "components", "pages", "bin", "cmd", "internal", "pkg", "server", "client",
+                   "web", "api", "static", "assets", "migrations", "db", "infra", "deploy", "tools", "examples"])
+_ls_cache = {}
+
+
+def _bare_path_like(tok):
+    if "://" in tok or tok.startswith(("http", "-", "@")) or len(tok) < 4:
+        return False
+    if not re.match(r"^[A-Za-z0-9_.\-/]+$", tok):
+        return False
+    base = tok.rstrip("/").rsplit("/", 1)[-1]
+    m = re.match(r"^.+\.([A-Za-z0-9]{1,5})$", base)
+    has_ext = bool(m and m.group(1).lower() in _CODE_EXT)
+    first = tok.lstrip("./").split("/")[0]
+    return has_ext or first in _KNOWN_DIRS
+
+
+def tracked_files(root):
+    if root not in _ls_cache:
+        rc, out = git(root, "ls-files")
+        _ls_cache.clear()
+        _ls_cache[root] = out.splitlines() if rc == 0 and out else walk_files(root)[0]
+    return _ls_cache[root]
+
+
+def _suggest(root, t):
+    base = t.rsplit("/", 1)[-1]
+    if not base or "." not in base:
+        return ""
+    hits = [f for f in tracked_files(root) if f.rsplit("/", 1)[-1] == base and f != t]
+    if len(hits) == 1:
+        return " (moved to %s?)" % hits[0]
+    if len(hits) > 1:
+        return " (same name exists at %s?)" % ", ".join(hits[:2])
+    return ""
+
+
 def _path_problem(root, tok, have_basename):
     if " " in tok or len(tok) > 120 or len(tok) < 3:
         return ""
@@ -450,7 +538,7 @@ def _path_problem(root, tok, have_basename):
             return ""  # "and/or", "client/server": prose, not a path
         if os.path.exists(os.path.join(root, t)):
             return ""
-        return "path `%s` does not exist" % tok
+        return "path `%s` does not exist%s" % (tok, _suggest(root, t))
     m = re.match(r"^[A-Za-z0-9_.\-]+\.([A-Za-z0-9]{1,5})$", t)
     if not m or m.group(1).lower() not in _CODE_EXT:
         return ""

@@ -23,13 +23,15 @@ class GuardImportTests(RepoCase):
         self.assertEqual(len(gs), 4, pats)
         for g in gs:
             self.assertEqual(g["type"], "guard")
-            self.assertEqual(g["enforce"]["mode"], "warn")
+            self.assertEqual(g["enforce"]["mode"], "block")  # explicit prohibitions block on the first attempt
             self.assertTrue(g["source"]["quote"])
             self.assertTrue(g["why"])
             self.assertEqual(g["violations"], 0)
         rm = [g for g in gs if "rm" in g["enforce"]["forbid_command"]][0]
         self.assertIn("CI caches it", rm["why"])
-        self.assertEqual(rm["enforce"]["forbid_command"], r"^rm\s+\-rf(?=\s|$)")
+        self.assertRegex("rm -rf dist", rm["enforce"]["forbid_command"])
+        self.assertRegex("rm -fr dist", rm["enforce"]["forbid_command"])
+        self.assertNotRegex("rm -r dist", rm["enforce"]["forbid_command"])
         # CLAUDE.md lines are not duplicated into a managed block
         self.assertNotIn("nsit:begin", read(self.root, "CLAUDE.md"))
 
@@ -55,38 +57,57 @@ class GuardImportTests(RepoCase):
         self.assertEqual(len([x for x in self.guards() if "git push" in x["text"]]), 1)
         self.assertEqual([x for x in self.guards() if "git push" in x["text"]][0]["status"], "retired")
 
-    def test_warn_then_block_escalation(self):
+    def test_explicit_prohibition_blocks_first_attempt(self):
         session_start(self.root)
         rc, parsed, out, err = pre_bash(self.root, "git push --force origin main")
-        self.assertEqual(rc, 0)
+        o = parsed["hookSpecificOutput"]
+        self.assertEqual(o["permissionDecision"], "deny")
+        self.assertIn("git push --force", o["permissionDecisionReason"])
+        g = [g for g in self.guards() if "git push" in g["text"]][0]
+        self.assertEqual(g["violations"], 1)
+
+    def test_warn_then_block_escalation_for_inferred_rules(self):
+        self.add_ok("--text", "Avoid force pushes", "--why", "history", "--forbid-cmd", r"^git push .*--force")
+        rc, parsed, out, err = pre_bash(self.root, "git push origin main --force")
         out1 = parsed["hookSpecificOutput"]
         self.assertNotIn("permissionDecision", out1)
         self.assertIn("was just broken", out1["additionalContext"])
         self.assertIn("next violation is blocked", out1["additionalContext"])
-        g = [g for g in self.guards() if "git push" in g["text"]][0]
-        self.assertEqual(g["violations"], 1)
-        rc, parsed, out, err = pre_bash(self.root, "git push --force origin main")
-        o = parsed["hookSpecificOutput"]
-        self.assertEqual(o["permissionDecision"], "deny")
-        g = [g for g in self.guards() if "git push" in g["text"]][0]
-        self.assertEqual(g["violations"], 2)
-        self.assertEqual(g["enforce"]["mode"], "block")
-        self.assertIn("escalated", [h["event"] for h in g["history"]])
-        # stays blocked
-        rc, parsed, out, err = pre_bash(self.root, "git push --force")
+        r = ledger(self.root)["rules"][0]
+        self.assertEqual(r["violations"], 1)
+        rc, parsed, out, err = pre_bash(self.root, "git push origin main --force")
         self.assertEqual(parsed["hookSpecificOutput"]["permissionDecision"], "deny")
+        r = ledger(self.root)["rules"][0]
+        self.assertEqual((r["violations"], r["enforce"]["mode"]), (2, "block"))
+        self.assertIn("escalated", [h["event"] for h in r["history"]])
+
+    def test_flag_order_and_short_flag_tolerance(self):
+        session_start(self.root)
+        for cmd in ("git push origin main --force", "git push -f", "git push -u -f origin main"):
+            rc, parsed, out, err = pre_bash(self.root, cmd)
+            self.assertEqual(parsed["hookSpecificOutput"]["permissionDecision"], "deny", cmd)
+        for cmd in ("git push --force-with-lease", "git push origin main", "git status"):
+            rc, parsed, out, err = pre_bash(self.root, cmd)
+            self.assertEqual(out.strip(), "", cmd)
+
+    def test_bash_c_and_substitution_are_unwrapped(self):
+        session_start(self.root)
+        for cmd in ('bash -c "cd web && git push --force"', "sh -c 'npm install x'", 'eval "npm i; npm install y"',
+                    "echo $(npm install z)"):
+            rc, parsed, out, err = pre_bash(self.root, cmd)
+            self.assertEqual(parsed["hookSpecificOutput"]["permissionDecision"], "deny", cmd)
 
     def test_instead_of_guard_message_points_to_alternative(self):
         session_start(self.root)
-        pre_bash(self.root, "npm install left-pad")
         rc, parsed, out, err = pre_bash(self.root, "npm install left-pad")
         reason = parsed["hookSpecificOutput"]["permissionDecisionReason"]
         self.assertIn("Use `pnpm` instead of `npm`", reason)
 
     def test_chained_commands_are_split(self):
         session_start(self.root)
-        pre_bash(self.root, "cd web && npm test")
-        rc, parsed, out, err = pre_bash(self.root, "echo hi; FOO=1 sudo npm ci | tee log")
+        rc, parsed, out, err = pre_bash(self.root, "cd web && npm install")
+        self.assertEqual(parsed["hookSpecificOutput"]["permissionDecision"], "deny")
+        rc, parsed, out, err = pre_bash(self.root, "echo hi; FOO=1 sudo npm install | tee log")
         self.assertEqual(parsed["hookSpecificOutput"]["permissionDecision"], "deny")
 
     def test_no_false_positive_inside_quotes_or_args(self):
@@ -124,10 +145,11 @@ class BlockModeTests(RepoCase):
 
     def test_never_blocks_the_nsit_cli(self):
         self.add_ok("--text", "No npm at all", "--why", "pnpm", "--forbid-cmd", "nsit|npm", "--block")
-        for cmd in ("nsit list", "python3 /x/solution/bin/nsit add --text 'never run npm' --why w",
-                    "cd /p && nsit retire r-1 --reason npm"):
+        for cmd in ("nsit list", "python3 /x/solution/bin/nsit add --text 'never run npm' --why w"):
             rc, parsed, out, err = pre_bash(self.root, cmd)
-            self.assertEqual(out.strip(), "", cmd)
+            self.assertNotEqual(parsed["hookSpecificOutput"]["permissionDecision"], "deny", cmd)
+        rc, parsed, out, err = pre_bash(self.root, "cd /p && nsit retire r-1 --reason npm")
+        self.assertEqual(out.strip(), "")  # not auto-allowed (chained) but never blocked either
 
     def test_forbid_path_blocks_edits(self):
         self.add_ok("--text", "Do not edit generated files", "--why", "overwritten by codegen", "--forbid-path",

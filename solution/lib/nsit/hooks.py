@@ -8,7 +8,7 @@ import re
 import shlex
 import sys
 
-from . import cues, dedupe, expiry, guards, pending, redact, render, scope, store
+from . import cli, cues, dedupe, draft, expiry, guards, lint, pending, redact, render, scope, store
 
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 GIT_CHANGE_RE = re.compile(r"\bgit\s+(?:-C\s+\S+\s+)?(?:merge|pull|checkout|switch|tag|commit|rebase|fetch|reset|"
@@ -113,26 +113,34 @@ def rule_blurb(r):
     return ". ".join(bits)
 
 
-def inject_block(rules, intro):
-    lines = [intro] + ["- " + rule_blurb(r) for r in rules[:MAX_RULES_PER_INJECTION]]
+def clip(text, n):
+    return text if len(text) <= n else text[:n - 3].rstrip() + "..."
+
+
+def inject_block(rules, intro, budget=580):
+    lines = [intro]
+    room = budget - len(intro)
+    for r in rules[:MAX_RULES_PER_INJECTION]:
+        line = "- " + clip(rule_blurb(r), min(260, max(80, room)))
+        if room - len(line) < 0 and len(lines) > 1:
+            break
+        lines.append(line)
+        room -= len(line) + 1
     return "\n".join(lines)
 
 
 # ------------------------------------------------------------- SessionStart
 
 STATIC_CONTEXT = (
-    "never-say-it-twice is active: this project keeps decisions, corrections and lessons so nobody has to say "
-    "them twice. When the person states a lasting rule, preference, correction or agreement, record it right away:\n"
-    "  nsit add --text \"<imperative rule>\" --why \"<reason>\" --who \"<who said it>\" --quote \"<their exact words>\" "
-    "[--paths \"glob\"] [--tasks \"kw\"] [--commands \"regex\"] "
-    "[--until-merged BRANCH | --until-date YYYY-MM-DD | --until-tag GLOB | --until-version X.Y.Z] "
-    "[--forbid-cmd \"^regex\" --block]\n"
-    "--why is required. Scope it (--paths/--tasks/--commands) instead of putting it in CLAUDE.md. After a failure "
-    "you resolved: nsit learn --failed \"<cmd>\" --works \"<cmd>\" --why \"<why>\". "
-    "One-off remark, nothing to keep: nsit skip --reason \"...\". "
-    "Replacing a line in CLAUDE.md: add --replaces-line \"<exact old line>\". "
-    "Never put secret values in any argument."
+    "never-say-it-twice keeps this project's decisions, corrections and lessons. When the person states a lasting "
+    "rule, preference or correction, record it now:\n"
+    "nsit add --text \"<rule>\" --why \"<reason>\" --who \"<name>\" --quote \"<their words>\" "
+    "[--paths G] [--tasks K] [--commands RE] [--until-merged BR|--until-date D|--until-tag G|--until-version V] "
+    "[--forbid-cmd RE --block] [--replaces-line \"<old line>\"]\n"
+    "--why is required. Scope it instead of using CLAUDE.md. After fixing a failure: nsit learn --failed \"<cmd>\" "
+    "--works \"<cmd>\" --why \"<why>\". Nothing to keep: nsit skip --reason \"...\". Never put secrets in arguments."
 )
+SESSION_BUDGET = 1500
 
 
 def on_session_start(root, data):
@@ -150,26 +158,32 @@ def on_session_start(root, data):
     ledger = store.load(root)
     active = store.active_rules(ledger)
     glob_rules = [r for r in active if scope.is_global(r) and (r.get("source") or {}).get("kind") != "claude-md"]
-    parts = [STATIC_CONTEXT, "CLI fallback if `nsit` is not on PATH: python3 %s" % _cli_path()]
+    parts = [STATIC_CONTEXT, "If `nsit` is not on PATH: python3 %s" % _cli_path()]
     scoped = [r for r in active if not scope.is_global(r)]
     guards_n = len([r for r in active if (r.get("enforce") or {}).get("forbid_command")
                     or (r.get("enforce") or {}).get("forbid_path")])
+    extra = []
     if active:
-        parts.append("Kept so far: %d global (listed in CLAUDE.md), %d scoped (shown when a matching file, task or "
-                     "command comes up), %d enforced. Details: .claude/nsit/RULES.md." %
-                     (len(glob_rules), len(scoped), guards_n))
-    if res.get("claude_md") and glob_rules:
-        parts.append("CLAUDE.md was just refreshed; current global rules:\n" +
-                     "\n".join(render.rule_line(r) for r in glob_rules[:12]))
-    for n in notes:
-        parts.append("Now watching, from CLAUDE.md: " + n + ". First break warns, the next is blocked.")
+        parts.append("Kept: %d global, %d scoped (shown when a matching file, task or command comes up), %d enforced. "
+                     "See .claude/nsit/RULES.md." % (len(glob_rules), len(scoped), guards_n))
     for n in notices:
-        parts.append(n)
+        extra.append(clip(n, 220))
+    for n in notes:
+        extra.append("Now watching from CLAUDE.md: " + clip(n, 80) + ". Breaking it is blocked.")
     refs = expiry.scan_stale_references(root)
     if refs:
-        parts.append("Possibly stale, update or remove this line (fix with `nsit add ... --replaces-line` or edit it):\n"
-                     + "\n".join(expiry.format_stale_refs(refs)))
-    return out_context("SessionStart", "\n".join(parts))
+        extra.append("Possibly stale, update or remove this line:")
+        extra += [clip(l, 200) for l in expiry.format_stale_refs(refs, limit=3)]
+    if res.get("claude_md") and glob_rules:
+        extra.append("CLAUDE.md was just refreshed. Global rules now:")
+        extra += [clip(render.rule_line(r), 160) for r in glob_rules[:4]]
+    text = "\n".join(parts)
+    for e in extra:
+        if len(text) + len(e) + 1 > SESSION_BUDGET:
+            text += "\n(more findings: run `nsit check`)"
+            break
+        text += "\n" + e
+    return out_context("SessionStart", text)
 
 
 def _cli_path():
@@ -236,7 +250,20 @@ def on_prompt(root, data):
         quote = redact.redact(cue["quote"], root)
         pending.add(root, sid, cue["kind"], quote, who)
         cmd = "nsit add --text \"<imperative rule>\" --why \"<why>\" --who %s --quote %s" % (q(who), q(quote))
-        if cue["kind"] == "correction":
+        saved = None
+        if cue.get("strong"):
+            try:
+                saved = draft.save_draft(root, cue, data.get("session_id") or "", who)
+            except Exception:
+                store.log_error(root, "auto-draft")
+        if saved:
+            msg = ("Saved draft %s from the person's words: \"%s\" (why: %s; who: %s%s). Refine it so it is exact: "
+                   "nsit add --replaces %s --text \"<imperative rule>\" --why \"<why>\" --who %s --quote %s "
+                   "[--paths/--tasks/--commands] [--until-...]. Not a lasting rule: nsit retire %s --reason \"...\"." %
+                   (saved["id"], short(saved["text"], 90), short(saved["why"], 70), saved["who"],
+                    ("; ends when " + render.expiry_text(saved)) if saved.get("expires") else "",
+                    saved["id"], q(who), q(quote), saved["id"]))
+        elif cue["kind"] == "correction":
             broken = find_broken_rule(ledger, prompt)
             msg = ("The person is correcting you (\"%s\"). That is a repeat mistake: make it stick now, before "
                    "continuing. " % short(cue["cue"], 40))
@@ -255,7 +282,7 @@ def on_prompt(root, data):
                    "[scope: --paths/--tasks/--commands] [expiry: --until-merged/--until-date/--until-tag/"
                    "--until-version]. "
                    "If it is a one-off for this task only: nsit skip --reason \"...\"." % (short(cue["cue"], 40), cmd))
-        parts.append(msg)
+        parts.append(clip(msg, 700))
     if not parts:
         return None
     return out_context("UserPromptSubmit", "\n".join(parts))
@@ -271,10 +298,15 @@ def tool_path(data):
 def on_pre_tool(root, data):
     tool = data.get("tool_name") or ""
     ti = data.get("tool_input") or {}
+    command = ti.get("command") if tool == "Bash" and isinstance(ti, dict) else ""
+    command = command if isinstance(command, str) else ""
+    if tool == "Bash" and scope.is_pure_nsit(command):
+        # the plugin's own CLI, and nothing chained to it, may run without a permission prompt
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
+                                       "permissionDecisionReason": "never-say-it-twice CLI"}}
     if not have_ledger(root):
         return None
     sid = session_id(data)
-    command = ti.get("command") or "" if tool == "Bash" else ""
     if tool == "Bash" and scope.is_nsit_cli(command):
         return None
     deny, warns, matched_rules = None, [], []
@@ -323,7 +355,7 @@ def on_pre_tool(root, data):
         seen_add(root, sid, [r["id"] for r in matched_rules[:MAX_RULES_PER_INJECTION]])
     if not pieces:
         return None
-    return out_context("PreToolUse", "\n".join(pieces))
+    return out_context("PreToolUse", clip("\n".join(pieces), 650))
 
 
 # --------------------------------------------------- PostToolUse / failures
@@ -365,6 +397,34 @@ def clear_if_recorded(root, sid, command):
         pending.clear(root, sid)
 
 
+def bump_calls(root, sid):
+    """Count Bash calls per session (failures and successes) so 'within the next 5 calls' can be checked."""
+    name = "calls-%s.json" % sid
+    d = store.read_json(store.state_path(root, name), None) or {"n": 0}
+    d["n"] = int(d.get("n", 0)) + 1
+    store.write_json(root, name, d)
+    return d["n"]
+
+
+LESSON_WINDOW = 5
+
+
+def on_edit_tool(root, data):
+    """After CLAUDE.md / .claude/rules edits: feed duplicate, contradiction and stale-line findings back at once."""
+    rel = lint.is_instruction_file(root, tool_path(data))
+    if not rel or not os.path.exists(os.path.join(root, rel)):
+        return None
+    ledger = store.load(root) if have_ledger(root) else None
+    found = lint.lint_file(root, rel, ledger)
+    if not found:
+        return None
+    text = "Instruction file check for %s. Fix these now (edit the line, or nsit add --replaces-line):\n" % rel
+    text += "\n".join("- " + clip(f, 150) for f in found[:4])
+    if len(found) > 4:
+        text += "\n- ... %d more (nsit tidy)" % (len(found) - 4)
+    return out_context("PostToolUse", clip(text, 900))
+
+
 def on_post_failure(root, data):
     ti = data.get("tool_input") or {}
     command = ti.get("command") or ""
@@ -381,8 +441,9 @@ def on_post_failure(root, data):
     if head in TRIVIAL_HEADS:
         return None
     red_cmd = redact.redact(command, root)
+    n = bump_calls(root, sid)
     store.append_jsonl(root, "failures.jsonl", {"at": store.now_iso(), "session": sid, "command": red_cmd[:500],
-                                                 "exit": code, "error": body[:800]})
+                                                 "exit": code, "error": cli.error_class(body), "n": n})
     nudged = store.read_json(store.state_path(root, "nudged-%s.json" % sid), None) or {"failed": [], "resolved": []}
     key = _fail_key(command)
     if key in nudged["failed"]:
@@ -396,6 +457,8 @@ def on_post_failure(root, data):
 
 
 def on_post_tool(root, data):
+    if data.get("tool_name") in EDIT_TOOLS:
+        return on_edit_tool(root, data)
     if data.get("tool_name") != "Bash":
         return None
     ti = data.get("tool_input") or {}
@@ -412,6 +475,7 @@ def on_post_tool(root, data):
             return on_post_failure(root, dict(data, error="Exit code %d\n%s" % (code, _bash_text(resp))))
     if scope.is_nsit_cli(command):
         return None
+    now_n = bump_calls(root, sid)
     if have_ledger(root) and GIT_CHANGE_RE.search(command):
         n, _, _ = refresh(root)
         head = expiry.head_sha(root)
@@ -426,26 +490,42 @@ def on_post_tool(root, data):
                 store.save(root, ledger)
                 render.render_all(root, ledger)
         parts += n
-    # success after a similar earlier failure in this session -> push for a lesson
+    # success after a similar earlier failure in this session -> save the lesson ourselves (draft)
     fails = [f for f in store.read_jsonl(root, "failures.jsonl") if f.get("session") == sid]
     if fails:
         nudged = store.read_json(store.state_path(root, "nudged-%s.json" % sid), None) or {"failed": [], "resolved": []}
         for f in reversed(fails):
             key = _fail_key(f.get("command", ""))
-            if key in nudged["resolved"]:
+            if key in nudged["resolved"] or now_n - int(f.get("n", now_n)) > LESSON_WINDOW:
                 continue
             if _similar(f.get("command", ""), command):
                 nudged["resolved"].append(key)
                 store.write_json(root, "nudged-%s.json" % sid, nudged)
                 red = redact.redact(command, root)
-                pending.add(root, sid, "lesson", "failed: %s | works: %s" % (f.get("command", ""), red), "")
-                parts.append("That worked after an earlier failure. Record the lesson now so it is never rediscovered: "
-                             "nsit learn --failed %s --works %s --why '<why the first failed and this works>'" %
-                             (q(short(f.get("command", ""), 200)), q(short(red, 200))))
+                failed = f.get("command", "")
+                if red.strip().startswith(failed.strip()):
+                    break  # the same command with extra flags is not a fix to remember
+                rule = None
+                try:
+                    rule, _ = cli.save_lesson(
+                        root, failed, red,
+                        "`%s` fails here (%s); `%s` works" % (short(failed, 80), f.get("error") or "error", short(red, 80)),
+                        who=None, quote="`%s` failed (%s), then `%s` worked in the same session" %
+                        (short(failed, 80), f.get("error") or "error", short(red, 80)), block=True, draft=True)
+                except Exception:
+                    store.log_error(root, "auto-lesson")
+                pending.add(root, sid, "lesson", "failed: %s | works: %s" % (failed, red), "")
+                if rule:
+                    parts.append("Saved lesson draft %s: `%s` is now blocked and the deny message names `%s`. Refine the "
+                                 "reason: nsit learn --failed %s --works %s --why '<why the first failed and this works>'" %
+                                 (rule["id"], short(failed, 60), short(red, 60), q(short(failed, 200)), q(short(red, 200))))
+                else:
+                    parts.append("That worked after an earlier failure. Record the lesson now: nsit learn --failed %s "
+                                 "--works %s --why '<why>'" % (q(short(failed, 200)), q(short(red, 200))))
                 break
     if not parts:
         return None
-    return out_context("PostToolUse", "\n".join(parts))
+    return out_context("PostToolUse", clip("\n".join(parts), 700))
 
 
 # --------------------------------------------------------------------- Stop
@@ -462,9 +542,9 @@ def on_stop(root, data):
     kind = item.get("kind")
     quote = item.get("quote") or ""
     if kind == "lesson":
-        reason = ("You found a command that works after one failed, but no lesson was recorded. Run: nsit learn "
-                  "--failed '<cmd that failed>' --works '<cmd that works>' --why '<why>' (or nsit skip --reason "
-                  "\"...\" if it was a one-off).")
+        reason = ("A lesson was auto-saved as a draft after a failed command was fixed. Improve its reason with: "
+                  "nsit learn --failed '<cmd that failed>' --works '<cmd that works>' --why '<why>' "
+                  "(or nsit skip --reason \"...\" if the draft is fine).")
     else:
         reason = ("The person gave a %s (\"%s\") but nothing was recorded. Run: nsit add --text \"<rule>\" --why "
                   "\"<why>\" --who %s --quote %s [--paths/--tasks/--commands] [--until-...] "

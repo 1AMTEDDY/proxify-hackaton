@@ -2,6 +2,10 @@
 import re
 
 _STRONG_DECISION = [
+    r"\b(?:leave|keep) [^.?!\n]{0,40}\balone\b", r"\bhold off\b", r"\b(?:don'?t|do not|dont) touch\b",
+    r"\buntil (?:the |our |my )?[\w./\-]+(?: (?:branch|pr|work|changes?))?(?: (?:is|are|has been|have been|gets|got))? ?"
+    r"(?:merged|lands?|landed|shipped|ships|released)\b",
+    r"\buntil (?:version |v)?\d+(?:\.\d+)+\b", r"\buntil \d{4}-\d{2}-\d{2}\b",
     r"\bfrom now on\b", r"\bgoing forward\b", r"\bmoving forward\b", r"\bfrom here on(?: out)?\b",
     r"\bwe(?:'ve| have)? (?:agreed|decided|settled|concluded|chose|picked)\b",
     r"\bwe(?:'ll| will) (?:use|go with|stick with|keep|always|never|not)\b",

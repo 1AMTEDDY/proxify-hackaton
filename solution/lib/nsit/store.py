@@ -90,38 +90,68 @@ def write_if_changed(path, text):
 
 
 class Lock(object):
-    """Very small cross-process lock using O_EXCL; breaks stale locks after 5s."""
+    """Cross-process lock around read-modify-write. fcntl.flock with a timeout (O_EXCL fallback)."""
 
     def __init__(self, root, timeout=3.0):
-        self.path = os.path.join(nsit_dir(root), ".lock")
+        self.root = root
         self.timeout = timeout
         self.fd = None
+        self.excl_path = None
 
     def __enter__(self):
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        try:
+            path = os.path.join(state_dir(self.root, create=True), "mutex")
+        except OSError:
+            return self
         end = time.time() + self.timeout
+        try:
+            import fcntl
+        except ImportError:
+            fcntl = None
+        if fcntl is not None:
+            try:
+                self.fd = os.open(path, os.O_CREAT | os.O_RDWR)
+            except OSError:
+                return self
+            while True:
+                try:
+                    fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return self
+                except (IOError, OSError):
+                    if time.time() > end:
+                        return self  # proceed unlocked rather than fail the session
+                    time.sleep(0.02)
+        self.excl_path = path + ".x"
         while True:
             try:
-                self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                self.fd = os.open(self.excl_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
                 return self
             except FileExistsError:
                 try:
-                    if time.time() - os.stat(self.path).st_mtime > 5:
-                        os.unlink(self.path)
+                    if time.time() - os.stat(self.excl_path).st_mtime > 5:
+                        os.unlink(self.excl_path)
                         continue
                 except OSError:
                     pass
                 if time.time() > end:
-                    return self  # proceed without the lock rather than fail
+                    return self
                 time.sleep(0.02)
+            except OSError:
+                return self
 
     def __exit__(self, *a):
         if self.fd is not None:
             try:
-                os.close(self.fd)
-                os.unlink(self.path)
-            except OSError:
+                if self.excl_path:
+                    os.close(self.fd)
+                    os.unlink(self.excl_path)
+                else:
+                    import fcntl
+                    fcntl.flock(self.fd, fcntl.LOCK_UN)
+                    os.close(self.fd)
+            except Exception:
                 pass
+            self.fd = None
 
 
 # ---------------------------------------------------------------------- ledger
@@ -135,12 +165,26 @@ def load(root):
     try:
         with open(p, "r", encoding="utf-8") as f:
             data = json.load(f)
-    except (OSError, ValueError):
+    except OSError:
+        return empty_ledger()
+    except ValueError:
+        _backup_corrupt(p)
         return empty_ledger()
     if not isinstance(data, dict) or not isinstance(data.get("rules"), list):
+        _backup_corrupt(p)
         return empty_ledger()
+    data["rules"] = [r for r in data["rules"] if isinstance(r, dict)]
     data.setdefault("version", LEDGER_VERSION)
     return data
+
+
+def _backup_corrupt(path):
+    """Move an unreadable ledger aside so a fresh one can start. Never raises."""
+    try:
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S")
+        os.replace(path, "%s.corrupt-%s" % (path, stamp))
+    except OSError:
+        pass
 
 
 def dumps(data):
