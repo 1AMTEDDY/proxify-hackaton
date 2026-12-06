@@ -9,6 +9,8 @@ from helpers import *
 sys.path.insert(0, LIB)
 from nsit import lessons  # noqa: E402
 
+import datetime as _dt
+TODAY = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d")
 FAILED = "cat CLAUDE.md; echo ---; make test 2>&1"
 FIXED = ("cat .claude/rules/*.md; echo ---; cat .claude/nsit/RULES.md; echo ---; APP_ENV=test make test 2>&1 | tail -20")
 
@@ -239,7 +241,8 @@ class C4OneRuleOnePlaceTests(RepoCase):
                     "--paths", "app/generated/**")
         rules_dir = os.path.join(self.root, ".claude", "rules")
         self.assertEqual([n for n in os.listdir(rules_dir)] if os.path.isdir(rules_dir) else [], [])
-        self.assertEqual(read(self.root, "CLAUDE.md").count("app/generated"), 1 + read(self.root, "CLAUDE.md").count("(why"))
+        md = read(self.root, "CLAUDE.md")
+        self.assertEqual(md.count("app/generated"), 1)  # the guard's reason is added to that line, not repeated
         rc, parsed, o, e = pre_tool(self.root, "Edit", {"file_path": "app/generated/schema.py", "old_string": "a", "new_string": "b"})
         self.assertEqual(decision(parsed), "deny")
 
@@ -429,7 +432,7 @@ class StalePathAutoFixTests(RepoCase):
         write(self.root, "settings/app.yml", "a: 1\n")
         commit_all(self.root, "settings")
         session_start(self.root)
-        self.assertEqual(read(self.root, "CLAUDE.md"), "- Settings are in settings/app.yml and nowhere else.\n")
+        self.assertEqual(read(self.root, "CLAUDE.md"), "- Settings are in settings/app.yml and nowhere else. (updated %s: the old path is gone)\n" % TODAY)
 
     def test_git_rename_is_preferred(self):
         write(self.root, "CLAUDE.md", "- Schemas: `db/schema/`.\n")
@@ -447,7 +450,7 @@ class StalePathAutoFixTests(RepoCase):
         commit_all(self.root, "pkg")
         rc, parsed, out, err = session_start(self.root)
         self.assertEqual(read(self.root, "CLAUDE.md"),
-                         "- Run `npm run test` before pushing.\n- Build with `npm run build`.\n")
+                         "- Run `npm run test` before pushing. (updated %s: the old script is gone)\n- Build with `npm run build`.\n" % TODAY)
         self.assertIn("test:unit -> test", ctx(parsed))
 
     def test_script_ambiguous_untouched(self):

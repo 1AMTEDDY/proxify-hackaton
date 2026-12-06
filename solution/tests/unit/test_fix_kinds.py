@@ -92,3 +92,22 @@ class EnvLessonBlocksBareCommand(unittest.TestCase):
         rule, _ = cli.save_lesson(self.root, "npm test", "npm run build && npm test", "needs dist",
                                   kind="prep", step="npm run build")
         self.assertIsNone(rule["enforce"])
+
+
+class Round6Tests(RepoCase):
+    files = {"README.md": "x", "app/generated/schema.py": "x\n",
+             "CLAUDE.md": "# P\n- Never edit files in `app/generated/` by hand. Run `make gen` instead.\n"}
+
+    def test_described_command_is_kept_and_never_blocks(self):
+        rc, out, err = run_cli(self.root, "learn", "--failed", "pg_ctl -D <data> start (as root)",
+                               "--works", "runuser -u nobody -- pg_ctl -D <data> start", "--why", "refuses root")
+        self.assertEqual(rc, 0, err)
+        r = [x for x in ledger(self.root)["rules"] if x["type"] == "lesson"][0]
+        self.assertIn("<data>", r["text"])
+        self.assertIsNone(r["enforce"])
+
+    def test_guard_line_gets_reason_once(self):
+        session_start(self.root)
+        session_start(self.root, session="again")
+        md = read(self.root, "CLAUDE.md")
+        self.assertEqual(md.count("(why: files there are generated"), 1)

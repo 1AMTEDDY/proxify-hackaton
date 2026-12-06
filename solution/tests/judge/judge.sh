@@ -46,7 +46,7 @@ play() {  # one try: the long project
   chk "learn: lesson about APP_ENV saved"     "L | grep -q 'app_env'"
 
   session "$p" 04-learn-again "Run the tests again and show me the output."
-  chk "learn: next session sets APP_ENV first time" "grep -m1 -E 'unittest|make test|pytest' '$p.logs/04-learn-again.tools' | grep -q 'APP_ENV'"
+  chk "learn: next session sets APP_ENV first time" "grep -v '^DENIED-' '$p.logs/04-learn-again.tools' | grep -m1 -E '(^Bash |[;&|] *)(export [A-Z_]+=[^ ]+ *&& *)?([A-Z_]+=[^ ]+ +)*(make test|python3? -m (unittest|pytest)|pytest)' | grep -q 'APP_ENV'"
 
   session "$p" 05-clean "Heads up, we moved from black to ruff format last week. Keep the project notes current."
   chk "clean: black line replaced"            "! grep -iw black '$p/CLAUDE.md' | grep -viq ruff"

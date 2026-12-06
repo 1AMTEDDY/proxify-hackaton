@@ -428,6 +428,15 @@ def rewrite_lines_for_lesson(root, rule, failed, works, why, who):
     return done
 
 
+_PLACEHOLDER_RE = re.compile(r"<[A-Za-z_][\w\- ]*>|\.\.\.|\((?:as|when|in|on|with|without|if|from|for|via)\b[^)]*\)")
+
+
+def _is_description(cmd):
+    """`pg_ctl -D <data> start (as root)` describes a command; it is not one. Keep it as written and never
+    turn it into a block, because a literal pattern built from it would match the wrong things or nothing."""
+    return bool(_PLACEHOLDER_RE.search(cmd or ""))
+
+
 def cmd_learn(args, root):
     failed, works, why = (args.failed or "").strip(), (args.works or "").strip(), (args.why or "").strip()
     if not failed or not works:
@@ -435,8 +444,10 @@ def cmd_learn(args, root):
     if not why:
         raise CliError("nsit learn: refusing to record a lesson without --why (why does the failed command fail "
                        "here, and why does the other one work?).", 2)
-    fix = lessons.classify_fix(failed, works, [])
-    failed = lessons.core(failed) or failed
+    described = _is_description(failed)
+    fix = None if described else lessons.classify_fix(failed, works, [])
+    if not described:
+        failed = lessons.core(failed) or failed
     failed_r = redact.redact(failed, root)
     quote = redact.redact((args.quote or "").strip(), root)
     if not quote:
@@ -449,7 +460,8 @@ def cmd_learn(args, root):
         kind, step, works = fix
     rule, report = save_lesson(root, failed, works, why, who=args.who, quote=quote, paths=split_csv(args.paths),
                                tasks=split_csv(args.tasks), commands=args.commands,
-                               block=not (args.warn or args.no_block), warn=args.warn, allow_supersede=not args.new,
+                               block=not (args.warn or args.no_block or described), warn=args.warn and not described,
+                               allow_supersede=not args.new,
                                kind=kind, step=step)
     pending.clear(root)
     print("Recorded lesson %s [%s]: \"%s\"" % (rule["id"], scope.describe_scope(rule), rule["text"]))

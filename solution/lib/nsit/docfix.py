@@ -157,6 +157,9 @@ def apply(root):
             edits, new_line = _scan_line(root, line, fence, ren, scripts, targets)
             if not edits or new_line == line or no > len(lines) or lines[no - 1] != line:
                 continue
+            if "(updated " not in new_line:
+                what_kind = "path" if any(k == "path" for k, _o, _n in edits) else "script"
+                new_line = new_line.rstrip() + " (updated %s: the old %s is gone)" % (store.now_iso()[:10], what_kind)
             lines[no - 1] = new_line
             dirty = True
             for kind, old, new in edits:

@@ -286,6 +286,30 @@ def _guard_why(root, clean, rel, no, key, alt):
     return why
 
 
+def _annotate_line(root, rel, no, why, who, when):
+    """Give a hand-written rule line its reason and source, in place, once. Skipped when the line has no real
+    reason to show or already carries a note."""
+    if not why or why.startswith("written project rule") or who == "CLAUDE.md":
+        return False
+    path = os.path.join(root, rel)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            lines = f.read().split("\n")
+    except (OSError, UnicodeDecodeError):
+        return False
+    if no < 1 or no > len(lines):
+        return False
+    line = lines[no - 1]
+    if "(why:" in line or "nsit:" in line or not line.strip():
+        return False
+    short = why.strip().rstrip(".")
+    if len(short) > 110:
+        short = short[:110].rsplit(" ", 1)[0] + "..."
+    lines[no - 1] = line.rstrip() + " (why: %s; %s, %s)" % (short, who, when)
+    store.atomic_write(path, "\n".join(lines))
+    return True
+
+
 def import_claude_md_guards(root, ledger):
     """Create/retire watch guards from CLAUDE.md lines. Returns list of changes (strings)."""
     changes = []
@@ -340,6 +364,8 @@ def import_claude_md_guards(root, ledger):
             "history": [],
         }
         store.add_history(rule, "imported", "watch guard imported from %s line %d" % (rel, no))
+        if _annotate_line(root, rel, no, rule["why"], rule["who"], (rule["when"] or "")[:10]):
+            store.add_history(rule, "annotated", "added the reason and source to %s line %d" % (rel, no))
         ledger["rules"].append(rule)
         changes.append("watching %s (from %s:%d)" % (watch, rel, no))
     for key, r in sorted(by_key.items(), key=lambda kv: kv[1]["id"]):
