@@ -250,7 +250,8 @@ def on_prompt(root, data):
         # Say where an unnamed speaker's name comes from, or Claude rightly refuses to attribute it.
         who_note = "" if cue["who"] else " (the person typing, from git user.name)"
         quote = redact.redact(cue["quote"], root)
-        pending.add(root, sid, cue["kind"], quote, who)
+        if cue.get("strong") or cue["kind"] == "correction":
+            pending.add(root, sid, cue["kind"], quote, who)
         cmd = "nsit add --text \"<imperative rule>\" --why \"<why>\" --who %s --quote %s" % (q(who), q(quote))
         saved = None
         if cue.get("strong"):
@@ -280,10 +281,9 @@ def on_prompt(root, data):
                         "--block. ")
             msg += "Record: " + cmd + " --type decision. If it is only about this one task: nsit skip --reason \"...\"."
         else:
-            msg = ("A decision or standing preference was stated (\"%s\"). Record it NOW, before other work: %s "
+            msg = ("This may contain a standing rule (\"%s\"). Only if it should hold beyond this task, record it: %s "
                    "[scope: --paths/--tasks/--commands] [expiry: --until-merged/--until-date/--until-tag/"
-                   "--until-version]. "
-                   "If it is a one-off for this task only: nsit skip --reason \"...\"." % (short(cue["cue"], 40), cmd))
+                   "--until-version]. If it only shapes the current task, record nothing." % (short(cue["cue"], 40), cmd))
         parts.append(clip(msg, 700))
     if not parts:
         return None
@@ -374,6 +374,17 @@ def _norm_tokens(cmd):
     return scope.command_tokens(first)
 
 
+_RUNNERS = ("npm", "pnpm", "yarn", "bun", "make", "just", "task", "cargo", "go", "poetry", "uv", "npx", "rake")
+
+
+def _script_family(toks):
+    """`npm run test:unit` / `npm test` / `make test-all` -> "test". Empty when not a script runner call."""
+    if not toks or toks[0] not in _RUNNERS:
+        return ""
+    rest = [t for t in toks[1:] if not t.startswith("-") and t != "run"]
+    return re.split(r"[:\-_.]", rest[0])[0] if rest else ""
+
+
 def _similar(a, b):
     ta, tb = _norm_tokens(a), _norm_tokens(b)
     if not ta or not tb:
@@ -384,9 +395,47 @@ def _similar(a, b):
         return False  # the very same command: not a "fix"
     if ta[0] == tb[0] and ta[1:2] == tb[1:2]:
         return True
+    if ta[0] == tb[0] and _script_family(ta) and _script_family(ta) == _script_family(tb):
+        return True  # npm run test:unit -> npm test, make test-all -> make test
     if len(ta) > 1 and ta[1:] == tb[1:]:
         return True
     return dedupe.jaccard(set(ta), set(tb)) >= 0.5
+
+
+_ASSIGN_RE = re.compile(r"^\s*(?:env\s+)?((?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+)")
+
+
+def _assignments(raw_seg):
+    m = _ASSIGN_RE.match(raw_seg or "")
+    return m.group(1).split() if m else []
+
+
+def _classify_fix(failed, works, oks_between):
+    """How does `works` fix `failed`? -> ("env", "A=1 B=2") | ("prep", "<step>") | None.
+
+    env:  the same command, now with VAR=value settings it lacked.
+    prep: the same command, now preceded by other steps in the chain, or run again after a separate
+          successful step since the failure (oks_between, oldest first)."""
+    want = _norm_tokens(failed)
+    if not want:
+        return None
+    raw = [x.strip() for x in scope.split_segments(works) if x.strip()]
+    for i, seg in enumerate(raw):
+        if scope.command_tokens(scope.normalize_segment(seg)) != want:
+            continue
+        new_env = [a for a in _assignments(seg) if a not in _assignments(failed)]
+        if new_env:
+            return ("env", " ".join(new_env))
+        steps = [x for x in raw[:i] if scope.command_tokens(scope.normalize_segment(x))[:1]
+                 and scope.command_tokens(scope.normalize_segment(x))[0] not in TRIVIAL_HEADS]
+        if steps:
+            return ("prep", " && ".join(steps))
+        between = [c for c in oks_between if _norm_tokens(c) and _norm_tokens(c)[0] not in TRIVIAL_HEADS
+                   and _norm_tokens(c) != want and not scope.is_nsit_cli(c)]
+        if between:
+            return ("prep", between[-1])
+        return None
+    return None
 
 
 def _fail_key(cmd):
@@ -494,6 +543,46 @@ def on_post_tool(root, data):
         parts += n
     # success after a similar earlier failure in this session -> save the lesson ourselves (draft)
     fails = [f for f in store.read_jsonl(root, "failures.jsonl") if f.get("session") == sid]
+    oks = store.read_jsonl(root, "ok-%s.jsonl" % sid)
+    store.append_jsonl(root, "ok-%s.jsonl" % sid, {"n": now_n, "command": redact.redact(command, root)[:300]},
+                       max_lines=50)
+    for f in reversed(fails):
+        if now_n - int(f.get("n", now_n)) > LESSON_WINDOW:
+            continue
+        nudged = store.read_json(store.state_path(root, "nudged-%s.json" % sid), None) or {"failed": [], "resolved": []}
+        key = _fail_key(f.get("command", ""))
+        if key in nudged["resolved"]:
+            continue
+        failed = f.get("command", "")
+        between = [o.get("command", "") for o in oks if int(o.get("n", 0)) > int(f.get("n", 0))]
+        fix = _classify_fix(failed, redact.redact(command, root), between)
+        if not fix:
+            continue
+        kind, step = fix
+        nudged["resolved"].append(key)
+        store.write_json(root, "nudged-%s.json" % sid, nudged)
+        red = redact.redact(command, root)
+        why = ("`%s` fails here (%s) unless %s" %
+               (short(failed, 80), f.get("error") or "error",
+                ("`%s` is set" % step) if kind == "env" else ("`%s` runs first" % short(step, 80))))
+        rule = None
+        try:
+            rule, _ = cli.save_lesson(root, failed, red, why, who=None,
+                                      quote="`%s` failed (%s), then %s worked in the same session" %
+                                      (short(failed, 80), f.get("error") or "error",
+                                       ("`%s`" % short(red, 80)) if kind == "env" or "&&" in red or ";" in red
+                                       else "`%s` then `%s`" % (short(step, 60), short(red, 60))),
+                                      draft=True, kind=kind, step=step)
+        except Exception:
+            store.log_error(root, "auto-lesson")
+        pending.add(root, sid, "lesson", "failed: %s | works: %s" % (failed, red), "")
+        if rule:
+            parts.append("Saved lesson draft %s: \"%s\" It goes in CLAUDE.md so the next session gets it right first "
+                         "time. If the reason is different, refine it: nsit add --replaces %s --type lesson --text "
+                         "\"...\" --why \"...\" --commands %s" % (rule["id"], short(rule["text"], 120), rule["id"],
+                                                                q((rule.get("scope") or {}).get("commands", [""])[0])))
+        fails = []  # handled
+        break
     if fails:
         nudged = store.read_json(store.state_path(root, "nudged-%s.json" % sid), None) or {"failed": [], "resolved": []}
         for f in reversed(fails):

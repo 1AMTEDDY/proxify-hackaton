@@ -253,9 +253,17 @@ def error_class(text):
 
 
 def save_lesson(root, failed, works, why, who=None, quote="", paths=None, tasks=None, commands=None,
-                block=True, warn=False, draft=False, allow_supersede=True):
-    """Create a lesson rule for a failed command and the command that works. Returns (rule, report lines)."""
+                block=True, warn=False, draft=False, allow_supersede=True, kind="replace", step=""):
+    """Create a lesson rule for a failed command and the command that works. Returns (rule, report lines).
+
+    kind "replace": the failed command is wrong; block it and name the one that works.
+    kind "prep":    the failed command is right but needs `step` run first. Never blocked (it works after the step).
+    kind "env":     the failed command is right but needs the settings in `step`. Never blocked, because blocking
+                    would also catch the fixed form (VAR=x prefixes are stripped before matching)."""
     failed_r, works_r = redact.redact(failed.strip(), root), redact.redact(works.strip(), root)
+    step_r = redact.redact((step or "").strip(), root)
+    if kind in ("prep", "env"):
+        block = warn = False
     toks = failed_r.split()
     head = re.escape(toks[0]) if toks else ""
     if len(toks) > 1 and re.match(r"^[a-z][a-z0-9_\-]*$", toks[1]):
@@ -263,7 +271,12 @@ def save_lesson(root, failed, works, why, who=None, quote="", paths=None, tasks=
     else:
         regex = "^%s\\b" % head
     cmds = [c for c in (commands or []) if c.strip()] or [regex]
-    text = "Do not run `%s`; run `%s` instead." % (_trim(failed_r, 90), _trim(works_r, 90))
+    if kind == "prep" and step_r:
+        text = "Run `%s` before `%s`." % (_trim(step_r, 90), _trim(failed_r, 90))
+    elif kind == "env" and step_r:
+        text = "Set `%s` when running `%s`, e.g. `%s`." % (_trim(step_r, 60), _trim(failed_r, 60), _trim(works_r, 90))
+    else:
+        text = "Do not run `%s`; run `%s` instead." % (_trim(failed_r, 90), _trim(works_r, 90))
     enf = None
     if block or warn:
         enf = {"forbid_command": guards.exact_regex(failed_r), "forbid_path": "",
