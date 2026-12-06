@@ -169,7 +169,7 @@ class Item12WhoTests(RepoCase):
         session_start(self.root)
         r = [x for x in ledger(self.root)["rules"] if x["type"] == "guard"][0]
         self.assertEqual(r["who"], "CLAUDE.md")
-        self.assertEqual(r["why"], "written project rule in CLAUDE.md line 1")
+        self.assertEqual(r["why"], "written project rule in CLAUDE.md line 1 (no reason given there)")
 
     def test_because_clause_wins(self):
         write(self.root, "CLAUDE.md", "- Never run `npm install` here because the lockfile is pnpm.\n")

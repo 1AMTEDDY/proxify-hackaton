@@ -232,7 +232,7 @@ def find_broken_rule(ledger, prompt):
     return best
 
 
-def auto_escalate(root, rule_id):
+def auto_escalate(root, rule_id, reason=""):
     """A correction that matches an existing rule: make that rule block now. Returns the rule or None."""
     with store.Lock(root):
         ledger = store.load(root)
@@ -240,6 +240,12 @@ def auto_escalate(root, rule_id):
         if not r or r.get("status") != "active":
             return None
         enf = r.get("enforce")
+        weak = (r.get("why") or "")
+        if reason and (not weak or weak.startswith(("written project rule", "Run ", "Use ")) or "no reason given" in weak):
+            r["why"] = redact.redact(reason, root)[:200]
+            store.add_history(r, "why-updated", "reason taken from the person's correction")
+            store.save(root, ledger)
+            render.render_all(root, ledger)
         if enf and enf.get("mode") == "block":
             return r
         if not enf:
@@ -299,7 +305,7 @@ def on_prompt(root, data):
             try:
                 broken0 = find_broken_rule(ledger, prompt)
                 if broken0:
-                    escalated = auto_escalate(root, broken0["id"])
+                    escalated = auto_escalate(root, broken0["id"], draft.why_from_prompt(redact.redact(prompt, root), cue.get("pos", 0)))
                     if escalated:
                         ledger = store.load(root)
             except Exception:
@@ -521,7 +527,7 @@ def on_post_failure(root, data):
     red_cmd = redact.redact(core_cmd, root)
     n = bump_calls(root, sid)
     store.append_jsonl(root, "failures.jsonl", {"at": store.now_iso(), "session": sid, "command": red_cmd[:500],
-                                                 "core": red_cmd[:500], "exit": code, "error": cli.error_class(body), "n": n})
+                                                 "core": red_cmd[:500], "exit": code, "error": cli.error_line(body, root) or cli.error_class(body), "n": n})
     nudged = store.read_json(store.state_path(root, "nudged-%s.json" % sid), None) or {"failed": [], "resolved": []}
     key = _fail_key(command)
     if key in nudged["failed"]:

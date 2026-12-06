@@ -316,7 +316,7 @@ def strip_relative_time(text):
 
 
 _BULLET_RE = re.compile(r"^(\s*(?:[-*+]|\d+[.)])\s+)?(.*?)\s*$", re.S)
-_WHY_SUFFIX_RE = re.compile(r"\s*\((?:why|reason):[^)]*\)\s*$")
+_WHY_SUFFIX_RE = re.compile(r"\s*\((?:why|reason):[^)]*\)\s*$|\s*\([^()]*\d{4}-\d{2}-\d{2}\)\s*$")
 
 
 def line_body(line):
@@ -388,3 +388,19 @@ def rewrite_line(root, rel, lineno, old_line, new_text, why="", who="", date="")
     from . import store
     store.atomic_write(path, "\n".join(lines))
     return new
+
+
+def replace_exact_line(root, rel, lineno, old_line, new_line):
+    """Swap one line of `rel` for another when it is still there. Returns True when written."""
+    path = os.path.join(root, rel)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            lines = f.read().split("\n")
+    except OSError:
+        return False
+    if not (1 <= lineno <= len(lines)) or lines[lineno - 1] != old_line:
+        return False
+    lines[lineno - 1] = new_line
+    from . import store
+    store.atomic_write(path, "\n".join(lines))
+    return True

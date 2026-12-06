@@ -132,8 +132,47 @@ def insert_rule(root, ledger, rule, allow_supersede=True, replaces=None, out=pri
         if old["id"] not in superseded and old.get("status") == "active":
             _supersede(old, rule, "explicit --replaces")
             report.append("Superseded %s (explicit): \"%s\"" % (old["id"], old.get("text", "")))
+    for old in ledger["rules"]:
+        if old.get("superseded_by") == rule["id"] and old.get("rewrote") and not rule.get("rewrote"):
+            taken = take_over_lines(root, rule, old)
+            if taken:
+                rule["rewrote"] = taken
+                report.append("Rewrote %s in place with the refined rule (it keeps the person's line)." % ", ".join(taken))
+            else:
+                rule["rewrote"] = list(old["rewrote"])
     ledger["rules"].append(rule)
     return report
+
+
+def take_over_lines(root, rule, old):
+    """The new rule replaces one that lives in a CLAUDE.md line: rewrite that same line with the refined text."""
+    done = []
+    for loc in old.get("rewrote") or []:
+        rel, _, no = loc.rpartition(":")
+        try:
+            no = int(no)
+        except ValueError:
+            continue
+        lines = expiry.read_lines_outside_block(os.path.join(root, rel))
+        otoks = dedupe.tokset(old.get("text", ""))
+        best = None
+        for n, l in lines:
+            if n == no and dedupe.soft_jaccard(dedupe.tokset(dedupe.line_body(l)), otoks) >= 0.5:
+                best = (n, l)
+                break
+        if not best:
+            for n, l in lines:
+                if dedupe.soft_jaccard(dedupe.tokset(dedupe.line_body(l)), otoks) >= 0.8:
+                    best = (n, l)
+                    break
+        if not best:
+            continue
+        why = rule.get("why", "") if "no reason given" not in rule.get("why", "") else ""
+        new = dedupe.rewrite_line(root, rel, best[0], best[1], rule["text"], why, rule.get("who", ""), rule.get("when", ""))
+        if new:
+            done.append("%s:%d" % (rel, best[0]))
+            store.add_history(rule, "rewrote-line", "%s:%d took over from %s" % (rel, best[0], old["id"]))
+    return done
 
 
 def rewrite_lines_for(root, rule, text, why, who, hits):
@@ -227,7 +266,8 @@ def cmd_add(args, root):
         report = insert_rule(root, ledger, rule, allow_supersede=not args.new,
                              replaces=(args.replaces or []))
         # CLAUDE.md / rules lines outside the managed block that overlap
-        hits = dedupe.scan_lines(root, text, forbid_cmd=(enf or {}).get("forbid_command"))
+        hits = [h for h in dedupe.scan_lines(root, text, forbid_cmd=(enf or {}).get("forbid_command"))
+                if "%s:%d" % (h["file"], h["line"]) not in (rule.get("rewrote") or [])]
         removed = None
         if args.replaces_line:
             target = args.in_file or "CLAUDE.md"
@@ -267,6 +307,17 @@ def cmd_add(args, root):
 def _trim(t, n=100):
     t = " ".join(t.split())
     return t if len(t) <= n else t[:n - 3] + "..."
+
+
+_ERR_LINE_RE = re.compile(r"\b\w*(?:Error|Exception)\b|\bFAILED\b|\berror:")
+
+
+def error_line(text, root=None):
+    """The last line of the output that looks like an error, redacted, max 120 chars. '' when none."""
+    for line in reversed([l.strip() for l in (text or "").splitlines()[-40:]]):
+        if line and _ERR_LINE_RE.search(line) and not line.startswith(("make: ***", "Traceback")):
+            return _trim(redact.redact(line, root), 120)
+    return ""
 
 
 def error_class(text):
@@ -335,9 +386,44 @@ def save_lesson(root, failed, works, why, who=None, quote="", paths=None, tasks=
         store.add_history(rule, "created", "%s from a failed command, recorded by %s" %
                           ("auto-saved draft" if draft else "learned", who))
         report = insert_rule(root, ledger, rule, allow_supersede=allow_supersede)
+        if kind in ("env", "prep") and not rule.get("rewrote"):
+            done = rewrite_lines_for_lesson(root, rule, failed_r, works_r, redact.redact(why, root), who)
+            report += ["Rewrote %s:%d in place to the working command." % (d[0], d[1]) for d in done]
         store.save(root, ledger)
         render.render_all(root, ledger)
     return rule, report
+
+
+def rewrite_lines_for_lesson(root, rule, failed, works, why, who):
+    """An env/prep lesson fixes how a command must be run: update the CLAUDE.md line that names that command."""
+    from . import lessons as _l
+    core = _l.core(failed) or failed.strip()
+    if not core or works.strip() == core:
+        return []
+    done = []
+    for rel in expiry.claude_md_files(root):
+        for no, line in expiry.read_lines_outside_block(os.path.join(root, rel)):
+            if works in line or core not in line:
+                continue
+            new_line = None
+            tick = "`" + core + "`"
+            if tick in line:
+                new_line = line.replace(tick, "`" + works + "`", 1)
+            else:
+                m = re.search(r"(?<![\w`/.-])" + re.escape(core) + r"(?![\w`/.-])", line)
+                if m:
+                    new_line = line[:m.start()] + "`" + works + "`" + line[m.end():]
+            if not new_line:
+                continue
+            meta = "; ".join(x for x in (("why: " + why.strip().rstrip(".")[:110]) if why.strip() else "",
+                                          ", ".join(x for x in (who, (rule.get("when") or "")[:10]) if x)) if x)
+            new_line = new_line.rstrip() + ((" (" + meta + ")") if meta else "")
+            if dedupe.replace_exact_line(root, rel, no, line, new_line):
+                done.append((rel, no))
+                store.add_history(rule, "rewrote-line", "%s:%d: %s" % (rel, no, redact.redact(line.strip(), root)))
+    if done:
+        rule["rewrote"] = ["%s:%d" % d for d in done]
+    return done
 
 
 def cmd_learn(args, root):

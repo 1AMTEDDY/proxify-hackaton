@@ -118,9 +118,48 @@ def _why_of(clean, rel="CLAUDE.md", no=0):
     if m and len(m.group(1).strip()) > 8:
         return m.group(1).strip(" .:,;-")[:200]
     sentences = re.split(r"(?<=[.!?])\s+", clean)
-    if len(sentences) >= 2:
-        return " ".join(sentences[1:]).strip()[:200]
-    return "written project rule in %s line %d" % (rel, no)
+    rest = [s for s in sentences[1:] if not re.match(r"(?i)^(?:run|use|see|try|prefer|instead|call|ask)\b", s)]
+    if rest:
+        return " ".join(rest).strip()[:200]
+    return "written project rule in %s line %d (no reason given there)" % (rel, no)
+
+
+_GENERATED_DIRS = set(["generated", "gen", "dist", "build", "vendor", "node_modules", "__generated__", "out"])
+_GENERATED_HEADER = re.compile(r"(?i)\bgenerated\b|do not edit|don'?t edit|auto-?generated")
+
+
+def generated_reason(root, glob, alt=None):
+    """'files there are generated, so hand edits are overwritten' for a generated folder, else None."""
+    base = glob.replace("/**", "").rstrip("/*")
+    d = os.path.join(root, base)
+    parts = [p.lower() for p in base.split("/")]
+    hit = bool(set(parts) & _GENERATED_DIRS)
+    if not hit and os.path.isdir(d):
+        checked = 0
+        for dp, dns, fns in os.walk(d):
+            for fn in sorted(fns):
+                try:
+                    with open(os.path.join(dp, fn), "r", encoding="utf-8", errors="replace") as f:
+                        head = f.readline() + f.readline()
+                except OSError:
+                    continue
+                checked += 1
+                if _GENERATED_HEADER.search(head):
+                    hit = True
+                    break
+                if checked >= 3:
+                    break
+            if hit or checked >= 3:
+                break
+    elif not hit and os.path.isfile(d):
+        try:
+            with open(d, "r", encoding="utf-8", errors="replace") as f:
+                hit = bool(_GENERATED_HEADER.search(f.readline() + f.readline()))
+        except OSError:
+            pass
+    if not hit:
+        return None
+    return "files there are generated, so hand edits are overwritten" + (" (regenerate with `%s`)" % alt if alt else "")
 
 
 def blame_line(root, rel, no):
@@ -239,6 +278,13 @@ def extract_from_text(lines):
     return found
 
 
+def _guard_why(root, clean, rel, no, key, alt):
+    why = _why_of(clean, rel, no)
+    if key[0] == "path" and why.startswith("written project rule"):
+        return generated_reason(root, key[1], alt) or why
+    return why
+
+
 def import_claude_md_guards(root, ledger):
     """Create/retire watch guards from CLAUDE.md lines. Returns list of changes (strings)."""
     changes = []
@@ -278,7 +324,7 @@ def import_claude_md_guards(root, ledger):
             "id": store.new_id(ledger, clean),
             "type": "guard",
             "text": clean,
-            "why": _why_of(clean, rel, no),
+            "why": _guard_why(root, clean, rel, no, key, alt),
             "who": author or "CLAUDE.md",
             "when": when or store.now_iso(),
             "source": {"kind": "claude-md", "quote": clean[:300], "session": "", "file": "%s:%d" % (rel, no)},

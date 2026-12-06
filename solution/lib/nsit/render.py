@@ -7,13 +7,17 @@ from . import expiry, scope, store
 BEGIN, END = expiry.BEGIN, expiry.END
 HEADER = "## Project memory (kept by never-say-it-twice)"
 BLOCK_CAP = 15
+WHY_CAP = 160
 STATUS_ORDER = ["active", "expired", "stale", "superseded", "retired"]
 
 
 def _one(s, n=None):
     s = " ".join(str(s or "").split())
     if n and len(s) > n:
-        s = s[:n - 3].rstrip() + "..."
+        cut = s[:n - 3]
+        if s[n - 3:n - 2] not in (" ", "") and " " in cut and len(cut) - cut.rfind(" ") <= 25:
+            cut = cut[:cut.rfind(" ")]  # never mid-word
+        s = cut.rstrip(" ,;:-") + "..."
     return s
 
 
@@ -28,7 +32,7 @@ def expiry_text(r):
 
 
 def rule_line(r):
-    meta = ["why: %s" % _one(r.get("why"), 200), "%s, %s" % (r.get("who") or "the user", (r.get("when") or "")[:10])]
+    meta = ["why: %s" % _one(r.get("why"), WHY_CAP), "%s, %s" % (r.get("who") or "the user", (r.get("when") or "")[:10])]
     ex = expiry_text(r)
     if ex:
         meta.append("until %s" % ex)
