@@ -60,17 +60,20 @@ class A3DangerousLearnTests(RepoCase):
     def lesson(self):
         return [r for r in ledger(self.root)["rules"] if r["type"] == "lesson"][0]
 
-    def test_learn_env_fix_never_blocks_either_form(self):
+    def test_learn_env_fix_blocks_only_the_bare_form(self):
         rc, out, err = run_cli(self.root, "learn", "--failed", "make test", "--works", "APP_ENV=test make test",
                                "--why", "config reads APP_ENV from the shell only")
         self.assertEqual(rc, 0, err)
         r = self.lesson()
-        self.assertIsNone(r["enforce"])
+        self.assertEqual(r["enforce"]["mode"], "block")
         self.assertIn("APP_ENV=test", r["text"])
-        for cmd in ("make test", "APP_ENV=test make test", "APP_ENV=test make test 2>&1 | tail -20",
-                    "cat x; make test 2>&1"):
+        for cmd in ("APP_ENV=test make test", "APP_ENV=test make test 2>&1 | tail -20"):
             rc, parsed, o, e = pre_bash(self.root, cmd, session="s2")
             self.assertNotIn("deny", o, cmd)
+        for cmd in ("make test", "cat x; make test 2>&1"):
+            rc, parsed, o, e = pre_bash(self.root, cmd, session="s3")
+            self.assertIn("deny", o, cmd)
+            self.assertIn("APP_ENV=test make test", o, cmd)
 
     def test_learn_prep_never_blocks(self):
         run_cli(self.root, "learn", "--failed", "npm test", "--works", "npm run build && npm test", "--why", "needs dist")
@@ -113,7 +116,7 @@ class A4SameSessionTests(RepoCase):
         post_ok(self.root, FIXED)
         ls = [r for r in ledger(self.root)["rules"] if r["type"] == "lesson"]
         self.assertEqual(len(ls), 1)
-        self.assertIsNone(ls[0]["enforce"])
+        self.assertEqual(ls[0]["enforce"]["mode"], "block")
         self.assertIn("APP_ENV=test", ls[0]["text"])
         self.assertNotIn("cat ", ls[0]["text"])
         self.assertEqual(ls[0]["scope"]["commands"], ["^make\\s+test\\b"])
@@ -121,6 +124,9 @@ class A4SameSessionTests(RepoCase):
         self.assertEqual(rec["core"], "make test")
         self.assertIn("APP_ENV=test", read(self.root, "CLAUDE.md"))
         rc, parsed, o, e = pre_bash(self.root, "make test", session="next")
+        self.assertIn("deny", o)
+        self.assertIn("APP_ENV=test make test", o)
+        rc, parsed, o, e = pre_bash(self.root, "APP_ENV=test make test", session="next")
         self.assertNotIn("deny", o)
 
     def test_failure_of_only_reading_commands_is_ignored(self):
@@ -361,7 +367,7 @@ class PipedFailureTests(RepoCase):
         ls = self.lessons_()
         self.assertEqual(len(ls), 1)
         self.assertIn("APP_ENV=test", ls[0]["text"])
-        self.assertIsNone(ls[0]["enforce"])
+        self.assertEqual(ls[0]["enforce"]["mode"], "block")
 
     def test_markers(self):
         from nsit import hooks
@@ -507,7 +513,7 @@ class E2LessonLineTests(RepoCase):
         self.assertNotIn("nsit:begin", md)
         les = [r for r in ledger(self.root)["rules"] if r["type"] == "lesson"][0]
         self.assertEqual(les["rewrote"], ["CLAUDE.md:3"])
-        self.assertIsNone(les["enforce"])
+        self.assertEqual(les["enforce"]["mode"], "block")
 
     def test_learn_prep_lesson_rewrites_plain_mention(self):
         write(self.root, "CLAUDE.md", "- Run tests with npm test before pushing.\n")

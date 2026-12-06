@@ -76,8 +76,9 @@ def _word_pattern(words, i):
 
 
 def exact_regex(cmd):
-    """Regex matching exactly this command line (whitespace-flexible), nothing longer."""
-    return "^" + r"\s+".join(re.escape(t) for t in cmd.split()) + r"\s*$"
+    """Regex matching exactly this command line (whitespace-flexible), nothing longer than trailing redirects
+    such as `2>&1` or `> out.log`, which change where output goes, not what runs."""
+    return "^" + r"\s+".join(re.escape(t) for t in cmd.split()) + r"(?:\s+\d*(?:>>?|<)&?\s*[^\s|;&]+)*\s*$"
 
 
 def _alternative_in(clean, cmd):

@@ -343,11 +343,12 @@ def save_lesson(root, failed, works, why, who=None, quote="", paths=None, tasks=
 
     kind "replace": the failed command is wrong; block it and name the one that works.
     kind "prep":    the failed command is right but needs `step` run first. Never blocked (it works after the step).
-    kind "env":     the failed command is right but needs the settings in `step`. Never blocked, because blocking
-                    would also catch the fixed form (VAR=x prefixes are stripped before matching)."""
+    kind "env":     the failed command is right but needs the settings in `step`. The bare command is blocked
+                    with the working form named; any command that carries those settings (prefix, export, env)
+                    passes, see guards._is_the_fix."""
     failed_r, works_r = redact.redact(failed.strip(), root), redact.redact(works.strip(), root)
     step_r = redact.redact((step or "").strip(), root)
-    if kind in ("prep", "env"):
+    if kind == "prep" or (kind == "env" and not step_r):
         block = warn = False
     toks = failed_r.split()
     head = re.escape(toks[0]) if toks else ""
@@ -366,8 +367,9 @@ def save_lesson(root, failed, works, why, who=None, quote="", paths=None, tasks=
     if block or warn:
         rx = guards.exact_regex(failed_r)
         # Safety net: never forbid something the working command also matches.
-        if not any(re.search(rx, sg) for sg in scope.command_segments(works_r)) and \
-                not any(re.search(rx, sg) for sg in lessons.segments(works_r)):
+        # (env lessons skip it: guards._is_the_fix lets any command carrying the settings through.)
+        if kind == "env" or (not any(re.search(rx, sg) for sg in scope.command_segments(works_r)) and
+                             not any(re.search(rx, sg) for sg in lessons.segments(works_r))):
             enf = {"forbid_command": rx, "forbid_path": "", "works": works_r,
                    "mode": "block" if block and not warn else "warn", "message": "Use `%s` instead." % works_r}
     who = redact.redact((who or "").strip(), root) or "Claude"

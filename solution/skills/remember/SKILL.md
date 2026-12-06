@@ -59,7 +59,7 @@ When a command failed and you found what works, record it:
 nsit learn --failed "<command that failed>" --works "<command that works>" --why "<what is true about this project>" [--paths ...] [--block]
 ```
 
-Do it as soon as the fix works, not at the end of the session. If the fix is a setting (`APP_ENV=test make test`) or a step that must run first, `learn` records it as a reminder and never blocks the command. Say why it failed (wrong version, missing flag, other directory), not just what to type.
+Do it as soon as the fix works, not at the end of the session. If the fix is a setting (`APP_ENV=test make test`), `learn` blocks only the bare command and lets the fixed form through. If it's a step that must run first, `learn` records a reminder and blocks nothing. Say why it failed (wrong version, missing flag, other directory), not just what to type.
 
 `learn` blocks the exact failed command by default, and the deny message names the working command. Use `--warn` to warn first or `--no-block` for a reminder only. The hooks may have saved a lesson draft already. If so, run `nsit learn` with the same commands and a better `--why`. It replaces the draft.
 

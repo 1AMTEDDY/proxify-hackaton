@@ -38,10 +38,11 @@ class FixKindsTest(RepoCase):
         ls = self.lessons()
         self.assertEqual(len(ls), 1)
         self.assertIn("APP_ENV=test", ls[0]["text"])
-        self.assertIsNone(ls[0]["enforce"])
-        for cmd in ("APP_ENV=test make test", "make test"):
-            rc, parsed, out, err = pre_bash(self.root, cmd, session="sess-2")
-            self.assertNotIn("deny", out, cmd)
+        self.assertEqual(ls[0]["enforce"]["mode"], "block")
+        rc, parsed, out, err = pre_bash(self.root, "APP_ENV=test make test", session="sess-2")
+        self.assertNotIn("deny", out)
+        rc, parsed, out, err = pre_bash(self.root, "make test", session="sess-3")
+        self.assertIn("deny", out)
         self.assertIn("APP_ENV=test", read(self.root, "CLAUDE.md"))
 
     def test_wrong_command_still_blocked(self):
@@ -60,3 +61,34 @@ class FixKindsTest(RepoCase):
         prompt(self.root, "Run the tests and don't change any source files.")
         rc, parsed, out, err = stop(self.root)
         self.assertNotIn("block", out)
+
+
+class EnvLessonBlocksBareCommand(unittest.TestCase):
+    """Judge run 4: Claude knew the APP_ENV lesson but ran plain `make test` first. The bare form is now denied."""
+
+    def setUp(self):
+        import tempfile, subprocess, os
+        self.root = tempfile.mkdtemp()
+        subprocess.run(["git", "init", "-q", self.root], check=True)
+        with open(os.path.join(self.root, "CLAUDE.md"), "w") as f:
+            f.write("# x\n")
+        from nsit import store
+        store.ensure(self.root) if hasattr(store, "ensure") else None
+
+    def test_env_lesson_denies_bare_but_not_fixed(self):
+        from nsit import cli, guards, store
+        rule, _ = cli.save_lesson(self.root, "make test", "APP_ENV=test make test", "tests need APP_ENV",
+                                  kind="env", step="APP_ENV=test")
+        self.assertEqual(rule["enforce"]["mode"], "block")
+        ledger = store.load(self.root)
+        for bad in ("make test", "make test 2>&1 | tail -20", "make test > out.log 2>&1"):
+            self.assertTrue(guards.evaluate_bash(ledger, bad), bad)
+        for ok in ("APP_ENV=test make test", "export APP_ENV=test && make test", "env APP_ENV=test make test",
+                   "APP_ENV=test make test 2>&1 | tail", "make test-all", "make test foo", "make lint"):
+            self.assertFalse(guards.evaluate_bash(ledger, ok), ok)
+
+    def test_prep_lesson_still_never_blocks(self):
+        from nsit import cli
+        rule, _ = cli.save_lesson(self.root, "npm test", "npm run build && npm test", "needs dist",
+                                  kind="prep", step="npm run build")
+        self.assertIsNone(rule["enforce"])
