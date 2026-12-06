@@ -40,17 +40,17 @@ A rule can carry a forbid pattern, for a command or a path. A PreToolUse hook th
 
 ## Install
 
-From GitHub (replace the placeholder with this repo's owner and name):
+From GitHub, inside Claude Code:
 
 ```
-/plugin marketplace add <owner>/<repo>
+/plugin marketplace add 1AMTEDDY/proxify-hackaton
 /plugin install never-say-it-twice@never-say-it-twice
 ```
 
-From a local clone:
+From a local clone, run this in the project you want it on. Use the full path, because with a relative one Claude loads no hooks once it starts in another folder.
 
 ```
-claude --plugin-dir ./solution
+claude --plugin-dir /full/path/to/proxify-hackaton/solution
 ```
 
 To try it on another project with nothing of your own setup around it:
