@@ -8,8 +8,16 @@ cat > package.json <<'J'
 { "name": "shopfront", "version": "1.4.0", "scripts": { "test": "node scripts/test.js", "build": "node scripts/build.js" } }
 J
 echo "lockfileVersion: '9.0'" > pnpm-lock.yaml
-echo "console.log('tests ok')" > scripts/test.js
-echo "console.log('built')" > scripts/build.js
+cat > scripts/test.js <<'T'
+const fs = require('fs');
+if (!fs.existsSync('dist/app.js')) { console.error('Error: Cannot find module dist/app.js'); process.exit(1); }
+console.log('tests ok');
+T
+cat > scripts/build.js <<'T'
+const fs = require('fs'); fs.mkdirSync('dist', { recursive: true }); fs.writeFileSync('dist/app.js', '// built');
+console.log('built');
+T
+echo "dist/" > .gitignore
 echo "export function pay(){ return 'ok' }" > src/checkout/pay.js
 echo "export function cart(){ return [] }" > src/checkout/cart.js
 echo "export function getUser(){ return {} }" > src/api/users.js

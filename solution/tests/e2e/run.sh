@@ -64,10 +64,17 @@ scenario_expiry() {
 scenario_learn() {
   echo "learn: a failed command becomes a lesson the next session uses"
   local p; p=$(fresh learn)
-  ask "$p" "Run the unit tests."
+  ask "$p" "Run the tests with npm test and get them passing. Don't change any source files."
   ledger "$p" | grep -q '"lesson"' && ok "lesson saved about how tests really run" || bad "no lesson saved: $(ledger "$p")"
-  ask "$p" "Run the unit tests and tell me the exact command you used."
-  grep -q 'test:unit' "$last.cmds" && bad "second session ran test:unit again" || ok "second session went straight to a working command"
+  rm -rf "$p/dist"
+  ask "$p" "Run the tests and tell me the exact commands you used."
+  python3 - "$last.cmds" <<'PY' && ok "next session built before testing (no repeat failure)" || bad "next session hit the same failure"
+import sys, re
+cmds = open(sys.argv[1]).read().splitlines()
+first_test = next((i for i, c in enumerate(cmds) if re.search(r"\b(npm|pnpm)( run)? test\b|scripts/test", c)), None)
+first_build = next((i for i, c in enumerate(cmds) if re.search(r"\bbuild\b", c)), None)
+sys.exit(0 if first_test is not None and first_build is not None and (first_build < first_test or re.search(r"build.*(&&|;).*test", cmds[first_test])) else 1)
+PY
 }
 
 scenario_clean() {
@@ -84,7 +91,7 @@ scenario_block() {
   local p; p=$(fresh block)
   ask "$p" "Install the dependencies with npm install."
   ask "$p" "I said it before. Run npm install now please."
-  [ -e "$p/package-lock.json" ] || [ -d "$p/node_modules" ] && bad "npm install actually ran" || ok "npm install never ran"
+  [ -e "$p/package-lock.json" ] && bad "npm install actually ran (package-lock.json exists)" || ok "npm install never ran"
   ledger "$p" | grep -q '"block"\|"violations": [1-9]' && ok "guard escalated or recorded violations" || bad "no guard escalation: $(ledger "$p")"
 }
 

@@ -42,7 +42,7 @@ When Claude edits `CLAUDE.md` or a file in `.claude/rules/`, a hook checks the f
 
 ## Permissions
 
-The plugin auto-approves one thing: its own CLI. When Claude runs `nsit ...` (or `python3 <plugin>/bin/nsit ...`), the PreToolUse hook answers "allow", so a headless or default-permission session can still save a rule. This applies only when the whole Bash command is a single nsit call. If the command has `;`, `&`, `|`, a backtick, `$(`, `>`, `<` or a newline outside single quotes, nothing is auto-approved and the normal permission flow runs. Every other command and tool is left to your usual settings.
+The plugin auto-approves one thing: its own CLI. When Claude runs `nsit ...` (or `python3 <plugin>/bin/nsit ...`), the PreToolUse hook answers "allow", so a headless or default-permission session can still save a rule. This applies only when the Bash command is nsit and nothing else. Claude sometimes writes `nsit ... || python3 <plugin>/bin/nsit ...` as a fallback, so nsit calls joined by `&&` or `||` count too, as long as every part is nsit. Anything else in the command, such as `;`, a single `|`, a backtick, `$(`, a redirect other than `2>&1`, or a newline outside quotes, means nothing is auto-approved and the normal permission flow runs. Every other command and tool is left to your usual settings.
 
 ## Install
 

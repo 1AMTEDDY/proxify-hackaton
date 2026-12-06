@@ -158,7 +158,7 @@ def on_session_start(root, data):
     ledger = store.load(root)
     active = store.active_rules(ledger)
     glob_rules = [r for r in active if scope.is_global(r) and (r.get("source") or {}).get("kind") != "claude-md"]
-    parts = [STATIC_CONTEXT, "If `nsit` is not on PATH: python3 %s" % _cli_path()]
+    parts = [STATIC_CONTEXT, "Run nsit as one plain command, no `||` fallback or redirects. Only if `nsit` is not found, use: python3 %s" % _cli_path()]
     scoped = [r for r in active if not scope.is_global(r)]
     guards_n = len([r for r in active if (r.get("enforce") or {}).get("forbid_command")
                     or (r.get("enforce") or {}).get("forbid_path")])
@@ -247,6 +247,8 @@ def on_prompt(root, data):
     cue = cues.detect(prompt)
     if cue:
         who = cue["who"] or store.git_user(root)
+        # Say where an unnamed speaker's name comes from, or Claude rightly refuses to attribute it.
+        who_note = "" if cue["who"] else " (the person typing, from git user.name)"
         quote = redact.redact(cue["quote"], root)
         pending.add(root, sid, cue["kind"], quote, who)
         cmd = "nsit add --text \"<imperative rule>\" --why \"<why>\" --who %s --quote %s" % (q(who), q(quote))
@@ -260,7 +262,7 @@ def on_prompt(root, data):
             msg = ("Saved draft %s from the person's words: \"%s\" (why: %s; who: %s%s). Refine it so it is exact: "
                    "nsit add --replaces %s --text \"<imperative rule>\" --why \"<why>\" --who %s --quote %s "
                    "[--paths/--tasks/--commands] [--until-...]. Not a lasting rule: nsit retire %s --reason \"...\"." %
-                   (saved["id"], short(saved["text"], 90), short(saved["why"], 70), saved["who"],
+                   (saved["id"], short(saved["text"], 90), short(saved["why"], 70), saved["who"] + who_note,
                     ("; ends when " + render.expiry_text(saved)) if saved.get("expires") else "",
                     saved["id"], q(who), q(quote), saved["id"]))
         elif cue["kind"] == "correction":
@@ -548,7 +550,7 @@ def on_stop(root, data):
     else:
         reason = ("The person gave a %s (\"%s\") but nothing was recorded. Run: nsit add --text \"<rule>\" --why "
                   "\"<why>\" --who %s --quote %s [--paths/--tasks/--commands] [--until-...] "
-                  "(or nsit skip --reason \"...\" if it was only for this task). CLI fallback: python3 %s" %
+                  "(or nsit skip --reason \"...\" if it was only for this task). Only if nsit is not found: python3 %s" %
                   ("correction" if kind == "correction" else "decision or preference", short(quote, 100),
                    q(item.get("who") or "the user"), q(quote), _cli_path()))
     return {"decision": "block", "reason": reason}

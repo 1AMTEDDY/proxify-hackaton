@@ -508,3 +508,24 @@ class R15NoGitTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPureNsitChains(unittest.TestCase):
+    """Claude often writes `nsit ... 2>&1 || python3 <path>/bin/nsit ...`; that must still self-approve."""
+
+    def test_fallback_chain_allowed(self):
+        from nsit import scope
+        cmd = ('nsit add --text "Use imperative mood (for example \'Add X\')." --why "parser" 2>&1 || '
+               'python3 /x/plugins/never-say-it-twice/bin/nsit add --text "Use imperative mood" --why "parser" 2>&1')
+        self.assertTrue(scope.is_pure_nsit(cmd))
+
+    def test_chain_with_other_command_refused(self):
+        from nsit import scope
+        for cmd in ('nsit list || rm -rf /', 'rm -rf / && nsit list', 'nsit list 2>&1 > out.txt',
+                    'nsit list ; ls', 'nsit add --text "$(id)" --why x', 'nsit list | sh',
+                    'nsit list &', 'nsit list || "rm" x'):
+            self.assertFalse(scope.is_pure_nsit(cmd), cmd)
+
+    def test_operators_inside_quotes_are_text(self):
+        from nsit import scope
+        self.assertTrue(scope.is_pure_nsit('nsit add --text "a && b || c (d)" --why "x; y"'))

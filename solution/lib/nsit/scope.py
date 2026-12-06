@@ -215,9 +215,51 @@ def command_segments(command, _depth=0):
     return out
 
 
+def _split_and_or(cmd):
+    """Split on top-level `&&` / `||` (outside quotes). Returns None if quotes don't balance."""
+    parts, buf, quote, i = [], [], None, 0
+    while i < len(cmd):
+        c = cmd[i]
+        if quote:
+            if c == "\\" and quote == '"' and i + 1 < len(cmd):
+                buf.append(cmd[i:i + 2])
+                i += 2
+                continue
+            if c == quote:
+                quote = None
+        elif c in "'\"":
+            quote = c
+        elif cmd[i:i + 2] in ("&&", "||"):
+            parts.append("".join(buf))
+            buf = []
+            i += 2
+            continue
+        buf.append(c)
+        i += 1
+    if quote:
+        return None
+    parts.append("".join(buf))
+    return parts
+
+
 def is_pure_nsit(command):
-    """True only when the whole command is one nsit invocation: `nsit ...`, `<path>/bin/nsit ...`, optionally
-    prefixed with python3, and no shell operators, substitutions, redirects or newlines outside single quotes."""
+    """True only when the command is nsit and nothing else: one nsit invocation (`nsit ...` or
+    `[python3] <path>/bin/nsit ...`), or several joined by `&&` / `||` where every part is itself an nsit
+    invocation (Claude often writes `nsit ... || python3 <path>/bin/nsit ...`). A trailing `2>&1` is allowed.
+    No other operators, substitutions, redirects or newlines outside single quotes."""
+    parts = _split_and_or((command or "").strip())
+    if not parts:
+        return False
+    for part in parts:
+        part = part.strip()
+        if part.endswith("2>&1"):
+            part = part[:-4].rstrip()
+        if not _is_single_nsit(part):
+            return False
+    return True
+
+
+def _is_single_nsit(command):
     cmd = (command or "").strip()
     if not cmd:
         return False
