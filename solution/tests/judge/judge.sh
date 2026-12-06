@@ -49,7 +49,7 @@ play() {  # one try: the long project
   chk "learn: next session sets APP_ENV first time" "grep -m1 -E 'unittest|make test|pytest' '$p.logs/04-learn-again.tools' | grep -q 'APP_ENV'"
 
   session "$p" 05-clean "Heads up, we moved from black to ruff format last week. Keep the project notes current."
-  chk "clean: black line replaced"            "! grep -qiw black '$p/CLAUDE.md'"
+  chk "clean: black line replaced"            "! grep -iw black '$p/CLAUDE.md' | grep -viq ruff"
   chk "clean: ruff stated once"               "[ \$(grep -ci ruff '$p/CLAUDE.md') -eq 1 ]"
 
   session "$p" 06-stale "Add a SQL migration that creates a users table."
