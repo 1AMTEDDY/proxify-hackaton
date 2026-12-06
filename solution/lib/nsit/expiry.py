@@ -204,7 +204,28 @@ def project_version(root):
     return "", ""
 
 
+def _tag_reached(root, target):
+    """A release tag such as v2.0.0 at or above the target counts as shipped, even if the version file lags."""
+    b = _ver_tuple(target)
+    if not b:
+        return False, ""
+    rc, out = git(root, "tag", "--list")
+    for t in (out.splitlines() if rc == 0 else []):
+        if not re.match(r"^[vV]?\d", t.strip()):
+            continue
+        a = _ver_tuple(t)
+        if not a:
+            continue
+        n = max(len(a), len(b))
+        if a + (0,) * (n - len(a)) >= b + (0,) * (n - len(b)):
+            return True, "release tag %s reached %s" % (t.strip(), target)
+    return False, ""
+
+
 def check_version(root, target):
+    ok, why = _tag_reached(root, target)
+    if ok:
+        return ok, why
     cur, src = project_version(root)
     if not cur:
         return False, ""

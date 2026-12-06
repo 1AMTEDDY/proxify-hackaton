@@ -46,7 +46,10 @@ missing required expired expire invalid wrong used use using case value empty bl
 different rotated rotate stale old new shared short long hardcoded read ignored loaded exposed checked committed
 leaked here there too still also now just very really safe secret key token password never always only fine ok
 correct valid stored saved kept hidden private public based enough needed what how why when where which who
-bindings binding names name files file pairs pair map maps mapping value values board code codes""".split())
+bindings binding names name files file pairs pair map maps mapping value values board code codes
+hashed encrypted reset locked protected managed generated provided configured validated working failing broken
+changed changing expiring rotating rotated pending being given included supported sent injected passed updated
+required missing expired needed loaded removed deleted revoked masked redacted""".split())
 
 # curl -u user:pass / --user user:pass
 _USERPASS_RE = re.compile(r"((?:^|\s)(?:-u|--user)[ =]['\"]?[^\s:'\"]{1,200}:)([^\s'\"]{3,300})")
@@ -182,7 +185,9 @@ def _redact_chunk(text, values):
             core = val.rstrip(".!?)]}")
             tail = val[len(core):]
             low = core.lower()
-            if len(core) < 3 or low in _SAYS_PLAIN_OK or re.match(r"^[a-z]{3,}(?:ed|ing|ly)$", low):
+            # Only known state words ("password is required") stay. Any other word after "password is" may be
+            # the password itself, so it goes, even a plain one like "stargazing".
+            if len(core) < 3 or low in _SAYS_PLAIN_OK:
                 return m.group(0)
             if m.group(1).lower().strip().startswith(("use", "using", "with")) and len(core) < 6:
                 return m.group(0)

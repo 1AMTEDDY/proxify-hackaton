@@ -111,3 +111,25 @@ class Round6Tests(RepoCase):
         session_start(self.root, session="again")
         md = read(self.root, "CLAUDE.md")
         self.assertEqual(md.count("(why: files there are generated"), 1)
+
+
+class CodexReviewTests(RepoCase):
+    files = {"README.md": "x", "pyproject.toml": '[project]\nname = "x"\nversion = "1.9.0"\n', "CLAUDE.md": "# P\n"}
+
+    def test_plain_word_password_is_redacted(self):
+        from nsit import redact
+        self.assertNotIn("stargazing", redact.redact("Always use password is stargazing for local builds", self.root))
+        self.assertEqual(redact.redact("the password is required", self.root), "the password is required")
+        run_cli(self.root, "add", "--text", "Always use password is stargazing for local builds", "--why", "dev")
+        for rel in (".claude/nsit/ledger.json", ".claude/nsit/RULES.md", "CLAUDE.md"):
+            p = os.path.join(self.root, rel)
+            if os.path.exists(p):
+                self.assertNotIn("stargazing", read(self.root, rel), rel)
+
+    def test_release_tag_ends_version_rule_when_file_lags(self):
+        from nsit import expiry
+        self.assertFalse(expiry.check_version(self.root, "2.0")[0])
+        git(self.root, "tag", "v2.0.0")
+        ok, why = expiry.check_version(self.root, "2.0")
+        self.assertTrue(ok)
+        self.assertIn("v2.0.0", why)
