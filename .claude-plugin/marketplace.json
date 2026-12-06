@@ -1,11 +1,12 @@
 {
   "name": "never-say-it-twice",
-  "owner": { "name": "Your name" },
+  "owner": { "name": "Peterson" },
+  "metadata": { "description": "Project memory for Claude Code: decisions with why, who and when, scoped, expiring and enforced." },
   "plugins": [
     {
       "name": "never-say-it-twice",
       "source": "./solution",
-      "description": "My entry for the Never say it twice challenge."
+      "description": "A project memory for Claude Code. Keeps decisions with who, when and why, applies them only where they belong, ends them when they expire, learns from failures, and blocks rules that keep getting broken."
     }
   ]
 }
