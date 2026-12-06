@@ -281,7 +281,7 @@ def save_lesson(root, failed, works, why, who=None, quote="", paths=None, tasks=
     if block or warn:
         enf = {"forbid_command": guards.exact_regex(failed_r), "forbid_path": "",
                "mode": "block" if block and not warn else "warn", "message": "Use `%s` instead." % works_r}
-    who = redact.redact((who or "").strip(), root) or store.git_user(root)
+    who = redact.redact((who or "").strip(), root) or "Claude"
     with store.Lock(root):
         ledger = store.load(root)
         rule = {
@@ -443,6 +443,7 @@ def cmd_tidy(args, root):
     for rel in expiry.claude_md_files(root):
         lines = expiry.read_lines_outside_block(os.path.join(root, rel))
         seen = {}
+        prev = []
         total = len(lines)
         if total > 200:
             findings.append("%s is %d lines long; long files get ignored. Move scoped rules to .claude/rules/ "
@@ -457,6 +458,15 @@ def cmd_tidy(args, root):
                 findings.append("%s:%d duplicate of line %d: \"%s\"" % (rel, no, seen[key], _trim(line.strip())))
                 removable.append((rel, line.strip()))
             else:
+                from . import lint
+                ts = dedupe.tokset(line)
+                for pno, pline in prev:
+                    if dedupe.soft_jaccard(ts, dedupe.tokset(pline)) >= 0.7 and \
+                            not lint._differ_by_identifier(line, pline):
+                        findings.append("%s:%d nearly duplicates line %d: \"%s\". Merge them." %
+                                        (rel, no, pno, _trim(line.strip())))
+                        break
+                prev.append((no, line))
                 seen[key] = no
             if key in sup_texts:
                 findings.append("%s:%d was superseded by a newer rule: \"%s\"" % (rel, no, _trim(line.strip())))

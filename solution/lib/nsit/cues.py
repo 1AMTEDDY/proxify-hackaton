@@ -88,24 +88,24 @@ def detect(prompt):
     text = prompt.strip()
     if len(text) < 12 or text.startswith("/"):
         return None
-    scan = text[:2500]
+    scan = text[:2000]
     question = scan.rstrip().endswith("?")
     who = extract_who(scan)
     for rx in _COR_RE:
         m = rx.search(scan)
         if m:
             return {"kind": "correction", "cue": m.group(0).strip(), "quote": _sentence(scan, m.start()),
-                    "who": who, "strong": True}
+                    "who": who, "strong": True, "pos": m.start()}
     for rx in _STRONG_RE:
         m = rx.search(scan)
         if m:
             return {"kind": "decision", "cue": m.group(0).strip(), "quote": _sentence(scan, m.start()),
-                    "who": who, "strong": True}
+                    "who": who, "strong": True, "pos": m.start()}
     if question:
         return None
     for rx in _DEC_RE:
         m = rx.search(scan)
         if m:
             return {"kind": "decision", "cue": m.group(0).strip(), "quote": _sentence(scan, m.start()),
-                    "who": who, "strong": False}
+                    "who": who, "strong": False, "pos": m.start()}
     return None

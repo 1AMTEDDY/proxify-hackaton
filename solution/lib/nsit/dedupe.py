@@ -1,4 +1,5 @@
 """Similarity, conflict detection, and scanning of CLAUDE.md / .claude/rules lines for overlaps."""
+import difflib
 import glob
 import os
 import re
@@ -35,6 +36,27 @@ def jaccard(a, b):
     if not a or not b:
         return 0.0
     return float(len(a & b)) / float(len(a | b))
+
+
+def _soft_eq(x, y):
+    if x == y:
+        return True
+    a, b = (x, y) if len(x) <= len(y) else (y, x)
+    return len(a) >= 4 and b.startswith(a) and len(b) - len(a) <= 4
+
+
+def soft_jaccard(a, b):
+    """Jaccard where linter/linters and commit/committing count as the same word (for paraphrase checks)."""
+    if not a or not b:
+        return 0.0
+    used, hit = set(), 0
+    for x in sorted(a):
+        for y in sorted(b):
+            if y not in used and _soft_eq(x, y):
+                used.add(y)
+                hit += 1
+                break
+    return float(hit) / float(len(a) + len(b) - hit)
 
 
 def polarity(text):
@@ -101,6 +123,60 @@ def scopes_overlap(a, b):
     return False
 
 
+_IDENT_RE = re.compile(r"[0-9]|[/_.]")
+
+
+def _identifier_tokens(text):
+    """Tokens that name one specific thing: anything with a digit, a path or dot, or inside backticks."""
+    out = set(w for w in tokens(text) if _IDENT_RE.search(w))
+    for chunk in re.findall(r"`([^`]+)`", text or ""):
+        out |= set(tokens(chunk))
+    return out
+
+
+def _near(a, b):
+    return a == b or difflib.SequenceMatcher(None, a, b).ratio() >= 0.8
+
+
+def same_statement(a_text, b_text):
+    """True when two rule texts say (almost) the same thing, so one may replace the other.
+
+    One differing token (a number, a module name, a path) is a different rule, not a rewording.
+    """
+    a, b = tokset(a_text), tokset(b_text)
+    j = jaccard(a, b)
+    if j < 0.5:
+        return False
+    da, db = a - b, b - a
+    ids = _identifier_tokens(a_text) | _identifier_tokens(b_text)
+    if (da | db) & ids:
+        return False
+    if not da or not db:
+        return True  # one wording contains the other
+    if j >= 0.75 and all(any(_near(x, y) for y in db) for x in da) and all(any(_near(y, x) for x in da) for y in db):
+        return True  # only inflections differ
+    return False
+
+
+_PAIR_RES = [
+    re.compile(r"(?i)\buse\s+`?([\w@./:\-]+)`?(?:\s+[^\s,.;]+){0,3}?,?\s+(?:instead of|rather than|over|and not|not)\s+`?([\w@./:\-]+)`?"),
+    re.compile(r"(?i)\b(?:never|don'?t|do not|avoid|stop)\s+(?:use|using|run|running)?\s*`?([\w@./:\-]+)`?[^.;\n]{0,30}?[,.;]\s*"
+               r"(?:and\s+)?(?:always\s+)?use\s+`?([\w@./:\-]+)`?"),
+]
+
+
+def replacement_pair(text):
+    """(new_choice, avoided) from "use X instead of Y" / "never Y, use X", lowercased; or None."""
+    t = text or ""
+    m = _PAIR_RES[0].search(t)
+    if m:
+        return m.group(1).lower(), m.group(2).lower()
+    m = _PAIR_RES[1].search(t)
+    if m:
+        return m.group(2).lower(), m.group(1).lower()
+    return None
+
+
 def find_overlaps(ledger, new):
     """Active rules that overlap `new`: [(rule, reason, supersede?)]."""
     out = []
@@ -118,9 +194,14 @@ def find_overlaps(ledger, new):
             reason = "same forbidden path"
         elif scopes_overlap(new, r):
             j = jaccard(ntok, tokset(r.get("text", "")))
-            if j >= 0.5:
+            npair, rpair = replacement_pair(new.get("text", "")), replacement_pair(r.get("text", ""))
+            if npair and rpair and npair[1] == rpair[1] and npair[0] != rpair[0]:
+                reason = "both say what to use instead of `%s`; the newer choice (`%s`) replaces `%s`" % (
+                    npair[1], npair[0], rpair[0])
+            elif same_statement(new.get("text", ""), r.get("text", "")):
                 reason = "similar wording (%.0f%% overlap)" % (j * 100)
-            else:
+            elif not ((_identifier_tokens(new.get("text", "")) ^ _identifier_tokens(r.get("text", "")))
+                      & (ntok ^ tokset(r.get("text", "")))):
                 pa, pb = polarity(new.get("text", "")), polarity(r.get("text", ""))
                 js = jaccard(nsub, subject_tokens(r.get("text", "")))
                 if pa and pb and pa != pb and js >= 0.34:

@@ -87,18 +87,45 @@ def derive_text(sentence):
     return t[:200]
 
 
-def parse_why(sentence, who):
+_CLAUSE_RE = re.compile(r"(?i)\b(?:because|since|so that|otherwise|the reason is(?: that)?)\b[\s,:]*([^.!?\n]{4,})")
+
+
+def why_from_prompt(prompt, pos):
+    """The because/since/so-that clause nearest the cue anywhere in the prompt, or ''."""
+    best, best_d = "", None
+    for m in _CLAUSE_RE.finditer((prompt or "")[:2000]):
+        d = abs(m.start() - (pos or 0))
+        if best_d is None or d < best_d:
+            best, best_d = m.group(1).strip(" .,;"), d
+    return best if len(best) >= 4 else ""
+
+
+def parse_why(sentence, who, prompt=None, pos=0):
     m = _WHY_RE.search(sentence)
     if m and len(m.group(1).strip(" .")) >= 4:
         return m.group(1).strip(" .,;")[:200]
+    wide = why_from_prompt(prompt, pos)
+    if wide:
+        return wide[:200]
     return "stated by %s; no reason given yet" % (who or "the user")
+
+
+def is_junk(text):
+    """Text that is mostly one repeated word or mostly redaction marks is not a rule."""
+    words = re.findall(r"[A-Za-z0-9\[\]]+", text or "")
+    if not words:
+        return True
+    low = [w.lower() for w in words]
+    if len(low) >= 4 and max(low.count(w) for w in set(low)) * 10 >= len(low) * 6:
+        return True
+    return sum(1 for w in words if w == "[REDACTED]" or w == "REDACTED") * 2 >= len(words)
 
 
 def worth_drafting(cue):
     if not cue.get("strong"):
         return False
     q = cue.get("quote") or ""
-    if len(dedupe.tokens(q)) < 3:
+    if len(dedupe.tokens(q)) < 3 or is_junk(q):
         return False
     if cue["kind"] == "correction":
         return bool(re.search(r"(?i)\b(don'?t|do not|never|stop|not|told you|said|use|we use)\b", q)) and \
@@ -106,7 +133,7 @@ def worth_drafting(cue):
     return True
 
 
-def save_draft(root, cue, session, who):
+def save_draft(root, cue, session, who, prompt=None):
     """Save a draft rule. Returns the rule, or None when nothing was saved (weak, duplicate, or already covered)."""
     if not worth_drafting(cue):
         return None
@@ -115,7 +142,7 @@ def save_draft(root, cue, session, who):
     if redact.is_mostly_secret(sentence, root):
         return None
     text = derive_text(sentence)
-    if redact.is_mostly_secret(text, root):
+    if redact.is_mostly_secret(text, root) or is_junk(text):
         return None
     m = _WHY_RE.search(sentence)
     paths = parse_paths(root, sentence[:m.start()] if m else sentence)
@@ -134,7 +161,7 @@ def save_draft(root, cue, session, who):
             if r.get("status") == "active" and (r.get("source") or {}).get("quote") == quote:
                 return None
         rule = {
-            "id": store.new_id(ledger, text), "type": "decision", "text": text, "why": parse_why(sentence, who),
+            "id": store.new_id(ledger, text), "type": "decision", "text": text, "why": parse_why(sentence, who, redact.redact(prompt or "", root), cue.get("pos", 0)),
             "who": who, "when": store.now_iso(), "draft": True,
             "source": {"kind": "prompt", "quote": quote, "session": session},
             "scope": {"paths": paths, "tasks": [], "commands": []}, "expires": exp, "anchors": [],

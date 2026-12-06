@@ -275,7 +275,7 @@ def _is_single_nsit(command):
                 i += 1
             elif c == '"':
                 quote = None
-            elif c in "$`":
+            elif c in "$`\n\r":
                 return False
         else:
             if c == "'" or c == '"':
@@ -291,10 +291,28 @@ def _is_single_nsit(command):
         return False
     if toks and toks[0] in ("python3", "python"):
         toks = toks[1:]
+        if toks and toks[0] == "nsit":
+            return False  # `python3 nsit` would run a file named nsit in the current directory
     if not toks:
         return False
-    first = toks[0]
-    return first == "nsit" or first.endswith("/bin/nsit")
+    return _is_own_nsit(toks[0])
+
+
+# This plugin's own launcher: <plugin>/bin/nsit, computed from this module (<plugin>/lib/nsit/scope.py).
+OWN_NSIT = os.path.realpath(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                                         "bin", "nsit"))
+
+
+def _is_own_nsit(token):
+    """Bare `nsit` (found on PATH through the plugin's bin/) or this plugin's own bin/nsit by absolute path."""
+    if token == "nsit":
+        return True
+    if not os.path.isabs(token):
+        return False
+    try:
+        return os.path.realpath(token) == OWN_NSIT
+    except (OSError, ValueError):
+        return False
 
 
 def match_command(rule, command):

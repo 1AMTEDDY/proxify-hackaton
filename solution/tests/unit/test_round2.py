@@ -20,8 +20,8 @@ class R1AllowOwnCliTests(RepoCase):
 
     def test_allowed_forms(self):
         for cmd in ('nsit add --text "Use pnpm; not npm" --why "lock (pnpm)"', "nsit list --all",
-                    'python3 "/x/plugin/bin/nsit" skip --reason "one-off"', "/x/plugin/bin/nsit check",
-                    "nsit add --text 'cost is $5 `ok`' --why w", "python3 /a/bin/nsit learn --failed 'npm test' --works 'pnpm test' --why w"):
+                    'python3 "%s" skip --reason "one-off"' % NSIT, NSIT + " check",
+                    "nsit add --text 'cost is $5 `ok`' --why w", "python3 " + NSIT + " learn --failed 'npm test' --works 'pnpm test' --why w"):
             self.assertEqual(self.decision(cmd), "allow", cmd)
 
     def test_allowed_even_without_ledger_and_with_blocking_rules(self):
@@ -366,8 +366,18 @@ class R8BranchMergeTests(RepoCase):
         git(self.root, "branch", "-q", "-D", "redesign")
         run_cli(self.root, "check")
         r = ledger(self.root)["rules"][0]
-        self.assertEqual(r["status"], "expired")
-        self.assertIn("now gone from local and remote refs", r["status_reason"])
+        self.assertEqual(r["status"], "stale")
+        self.assertIn("was deleted without being merged", r["status_reason"])
+
+    def test_deleted_unmerged_branch_is_stale_not_merged(self):
+        self.make_branch("redesign")
+        self.add_rule("redesign")
+        git(self.root, "branch", "-q", "-D", "redesign")
+        run_cli(self.root, "check")
+        r = ledger(self.root)["rules"][0]
+        self.assertEqual(r["status"], "stale")
+        self.assertNotIn("after merging", r["status_reason"])
+        self.assertIn("deleted without being merged", r["status_reason"])
 
     def test_branch_never_existed_is_not_merged(self):
         self.add_rule("redesign")
@@ -378,7 +388,7 @@ class R8BranchMergeTests(RepoCase):
         self.make_branch("redesign")
         run_cli(self.root, "check")  # records the tip once the branch exists
         git(self.root, "branch", "-q", "-D", "redesign")
-        self.assertEqual(self.status(), "expired")
+        self.assertEqual(self.status(), "stale")
 
     def test_gone_after_ff_merge_names_commit(self):
         self.make_branch("redesign")
@@ -516,7 +526,7 @@ class TestPureNsitChains(unittest.TestCase):
     def test_fallback_chain_allowed(self):
         from nsit import scope
         cmd = ('nsit add --text "Use imperative mood (for example \'Add X\')." --why "parser" 2>&1 || '
-               'python3 /x/plugins/never-say-it-twice/bin/nsit add --text "Use imperative mood" --why "parser" 2>&1')
+               'python3 ' + NSIT + ' add --text "Use imperative mood" --why "parser" 2>&1')
         self.assertTrue(scope.is_pure_nsit(cmd))
 
     def test_chain_with_other_command_refused(self):

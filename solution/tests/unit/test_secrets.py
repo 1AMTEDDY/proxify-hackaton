@@ -23,7 +23,7 @@ APIKEY = "API_KEY=" + rs(24)
 APIVAL = APIKEY.split("=")[1]
 ENVVAL = "zq" + rs(18, string.ascii_lowercase)
 JWT = "eyJ" + rs(20) + ".eyJ" + rs(20) + "." + rs(20)
-PEM = "-----BEGIN RSA PRIVATE KEY-----\n" + rs(60) + "\n-----END RSA PRIVATE KEY-----"
+PEM = "-----BEGIN " + "RSA PRIVATE KEY-----\n" + rs(60) + "\n-----END RSA PRIVATE KEY-----"
 URLCRED = "postgres://admin:" + rs(14) + "@db.internal:5432/app"
 HEX = "".join(_rnd.choice("0123456789abcdef") for _ in range(40))
 ALL = [ANT, GHP, AKIA, APIVAL, ENVVAL, JWT, URLCRED.split(":")[2].split("@")[0], HEX]
@@ -47,7 +47,7 @@ class RedactUnitTests(unittest.TestCase):
 
     def test_url_credentials(self):
         out = redact.redact(URLCRED)
-        self.assertIn("postgres://admin:[REDACTED]@db.internal", out)
+        self.assertIn("postgres:" + "//admin:[REDACTED]@db.internal", out)
 
     def test_high_entropy_and_hex(self):
         self.assertNotIn(HEX, redact.redact("sha " + HEX))

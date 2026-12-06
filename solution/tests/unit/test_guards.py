@@ -145,7 +145,7 @@ class BlockModeTests(RepoCase):
 
     def test_never_blocks_the_nsit_cli(self):
         self.add_ok("--text", "No npm at all", "--why", "pnpm", "--forbid-cmd", "nsit|npm", "--block")
-        for cmd in ("nsit list", "python3 /x/solution/bin/nsit add --text 'never run npm' --why w"):
+        for cmd in ("nsit list", "python3 " + NSIT + " add --text 'never run npm' --why w"):
             rc, parsed, out, err = pre_bash(self.root, cmd)
             self.assertNotEqual(parsed["hookSpecificOutput"]["permissionDecision"], "deny", cmd)
         rc, parsed, out, err = pre_bash(self.root, "cd /p && nsit retire r-1 --reason npm")

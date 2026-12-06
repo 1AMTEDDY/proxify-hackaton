@@ -20,6 +20,9 @@ MAX_RULES_PER_INJECTION = 5
 
 # ----------------------------------------------------------------- utilities
 
+AUTO_WHO = "Claude (observed in session)"
+
+
 def q(s):
     return shlex.quote(s)
 
@@ -151,6 +154,10 @@ def on_session_start(root, data):
             os.unlink(store.state_path(root, seen_path(sid)))
         except OSError:
             pass
+    try:
+        store.prune_state(root, keep_sid=sid)
+    except Exception:
+        store.log_error(root, "prune-state")
     notices, notes, res = refresh(root, import_guards=True)
     head = expiry.head_sha(root)
     if head:
@@ -256,7 +263,7 @@ def on_prompt(root, data):
         saved = None
         if cue.get("strong"):
             try:
-                saved = draft.save_draft(root, cue, data.get("session_id") or "", who)
+                saved = draft.save_draft(root, cue, data.get("session_id") or "", who, prompt=prompt)
             except Exception:
                 store.log_error(root, "auto-draft")
         if saved:
@@ -567,7 +574,7 @@ def on_post_tool(root, data):
                 ("`%s` is set" % step) if kind == "env" else ("`%s` runs first" % short(step, 80))))
         rule = None
         try:
-            rule, _ = cli.save_lesson(root, failed, red, why, who=None,
+            rule, _ = cli.save_lesson(root, failed, red, why, who=AUTO_WHO,
                                       quote="`%s` failed (%s), then %s worked in the same session" %
                                       (short(failed, 80), f.get("error") or "error",
                                        ("`%s`" % short(red, 80)) if kind == "env" or "&&" in red or ";" in red
@@ -601,7 +608,7 @@ def on_post_tool(root, data):
                     rule, _ = cli.save_lesson(
                         root, failed, red,
                         "`%s` fails here (%s); `%s` works" % (short(failed, 80), f.get("error") or "error", short(red, 80)),
-                        who=None, quote="`%s` failed (%s), then `%s` worked in the same session" %
+                        who=AUTO_WHO, quote="`%s` failed (%s), then `%s` worked in the same session" %
                         (short(failed, 80), f.get("error") or "error", short(red, 80)), block=True, draft=True)
                 except Exception:
                     store.log_error(root, "auto-lesson")

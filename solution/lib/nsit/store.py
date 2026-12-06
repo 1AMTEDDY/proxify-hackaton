@@ -270,6 +270,41 @@ def write_json(root, name, obj):
     atomic_write(os.path.join(sd, name), json.dumps(redact.redact_deep(obj, root), indent=2, sort_keys=True) + "\n")
 
 
+_SESSION_FILE_RE = re.compile(r"^(?:calls|nudged|seen|ok|pending)-.+")
+
+
+def prune_state(root, keep_sid=None, max_age_days=7, max_files=50):
+    """Delete per-session state files older than max_age_days, and the oldest beyond max_files. Returns count."""
+    d = state_dir(root)
+    try:
+        names = [n for n in os.listdir(d) if _SESSION_FILE_RE.match(n)]
+    except OSError:
+        return 0
+    now = time.time()
+    keep_tag = ("-%s." % keep_sid) if keep_sid else None
+    entries = []
+    for n in names:
+        if keep_tag and keep_tag in n:
+            continue
+        try:
+            entries.append((os.stat(os.path.join(d, n)).st_mtime, n))
+        except OSError:
+            pass
+    entries.sort()
+    doomed = [n for m, n in entries if now - m > max_age_days * 86400]
+    rest = [n for m, n in entries if n not in doomed]
+    if len(rest) > max_files:
+        doomed += rest[:len(rest) - max_files]
+    gone = 0
+    for n in doomed:
+        try:
+            os.unlink(os.path.join(d, n))
+            gone += 1
+        except OSError:
+            pass
+    return gone
+
+
 def state_path(root, name):
     return os.path.join(state_dir(root), name)
 

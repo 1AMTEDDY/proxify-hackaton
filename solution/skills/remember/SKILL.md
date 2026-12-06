@@ -20,7 +20,7 @@ nsit add --text "<short imperative>" --why "<reason>" --who "<name>" --quote "<t
 
 - text: one imperative line. "Use pnpm, not npm." Not a story.
 - why: ask if you can't tell. Otherwise take it from their words. Never leave it empty or write "because the user said so".
-- who: the name they gave. If none, leave `--who` out and the hook default is used.
+- who: the name they gave. If none, leave `--who` out and the hook default is used. For `nsit learn`, leaving `--who` out records "Claude".
 - quote: their exact words. Trim to the useful part. No secrets.
 - scope: pick the narrowest one that is true.
   - `--paths` when it is about a folder or file type (`src/billing/**`).
@@ -34,7 +34,7 @@ The hooks may already have saved a draft from the person's words ("Saved draft <
 
 ## 2. Check for an older rule first
 
-Run `nsit list --json` and look for the same topic. If one exists, pass `--replaces <id>`. If the new rule just overlaps, `add` supersedes the old one on its own. Use `--new` only when both really should stay.
+Run `nsit list --json` and look for the same topic. If one exists, pass `--replaces <id>`. If the new rule just overlaps, `add` supersedes the old one on its own. Use `--new` only when both really should stay. A rule that differs only by a number, a path or a module name is a different rule and stays. "Use yarn instead of npm" replaces an older "use pnpm instead of npm".
 
 `add` also prints any line in CLAUDE.md or `.claude/rules/` that conflicts with the new rule. If one of them contradicts it, rerun with `--replaces-line "<the exact line>"` so it is removed in place. Don't leave two lines that disagree.
 
@@ -63,7 +63,7 @@ Do it as soon as the fix works, not at the end of the session. Say why it failed
 
 ## 5. No secrets
 
-Never put a key, token, password or `.env` value in text, why, quote or a command. Describe where it lives instead: "the Stripe key is in `.env` as STRIPE_KEY" is fine. The value never is. The CLI redacts and refuses secrets, but don't rely on that.
+Never put a key, token, password or `.env` value in text, why, quote or a command, including `-p VALUE`, `--password VALUE` and `--token VALUE` flags. Describe where it lives instead: "the Stripe key is in `.env` as STRIPE_KEY" is fine. The value never is. The CLI redacts and refuses secrets, but don't rely on that. A redacted command such as `mysql -p[REDACTED] -h db` is still a fine lesson.
 
 If the message was not worth keeping (a one-off request, a joke), run `nsit skip --reason "<why>"`. That clears the pending flag.
 

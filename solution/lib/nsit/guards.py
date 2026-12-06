@@ -1,4 +1,5 @@
 """Guards: rules with enforce patterns, watch-guards imported from CLAUDE.md, and evaluation."""
+import datetime
 import re
 
 from . import expiry, scope, store
@@ -44,7 +45,33 @@ def command_regex(cmd):
                 look += r"(?=.*\s-[A-Za-z]*%s[A-Za-z]*(?:\s|$))" % ch
         else:
             look += r"(?=.*\s%s(?:\s|$))" % re.escape(f)
-    return "^" + look + r"\s+".join(re.escape(t) for t in words) + r"(?=\s|$)"
+    return "^" + look + r"\s+".join(_word_pattern(words, i) for i in range(len(words))) + r"(?=\s|$)"
+
+
+# Spellings that mean the same thing, so `npm i left-pad` is caught by "never run `npm install`".
+_FIRST_ALIASES = {"pip": ["pip", "pip3"], "pip3": ["pip", "pip3"], "python": ["python", "python3"],
+                  "python3": ["python", "python3"]}
+_SUB_ALIASES = {("npm", "install"): ["install", "i", "in", "add"], ("npm", "i"): ["install", "i", "in", "add"],
+                ("npm", "add"): ["install", "i", "in", "add"], ("pnpm", "install"): ["install", "i"],
+                ("pnpm", "i"): ["install", "i"], ("yarn", "install"): ["install"],
+                ("npm", "uninstall"): ["uninstall", "un", "remove", "rm", "r"],
+                ("npm", "remove"): ["uninstall", "un", "remove", "rm", "r"],
+                ("pnpm", "remove"): ["remove", "rm", "uninstall", "un"],
+                ("pnpm", "rm"): ["remove", "rm", "uninstall", "un"],
+                ("npm", "test"): ["test", "t", "tst"], ("npm", "t"): ["test", "t", "tst"]}
+
+
+def _word_pattern(words, i):
+    w = words[i]
+    if i == 0:
+        alts = _FIRST_ALIASES.get(w)
+    elif i == 1:
+        alts = _SUB_ALIASES.get((words[0], w))
+    else:
+        alts = None
+    if alts:
+        return "(?:%s)" % "|".join(re.escape(a) for a in alts)
+    return re.escape(w)
 
 
 def exact_regex(cmd):
@@ -84,11 +111,65 @@ def _clean_line(line):
     return " ".join(t.split())
 
 
-def _why_of(clean):
+def _why_of(clean, rel="CLAUDE.md", no=0):
+    """The reason written on the line: a because-clause, or the sentence after the prohibition."""
     m = re.search(r"(?i)\b(?:because|since|as it|so that|otherwise)\b(.*)$", clean)
     if m and len(m.group(1).strip()) > 8:
         return m.group(1).strip(" .:,;-")[:200]
-    return clean[:200]
+    sentences = re.split(r"(?<=[.!?])\s+", clean)
+    if len(sentences) >= 2:
+        return " ".join(sentences[1:]).strip()[:200]
+    return "written project rule in %s line %d" % (rel, no)
+
+
+def blame_line(root, rel, no):
+    """(author, iso date) of a committed line, or (None, None) when git cannot say."""
+    if not no:
+        return None, None
+    rc, out = expiry.git(root, "blame", "-L", "%d,%d" % (no, no), "--porcelain", "--", rel)
+    if rc != 0 or not out:
+        return None, None
+    first = out.splitlines()[0].split()
+    if not first or set(first[0]) == set("0"):
+        return None, None  # not committed yet
+    author, when = None, None
+    for l in out.splitlines()[1:12]:
+        if l.startswith("author "):
+            author = l[7:].strip()
+        elif l.startswith("author-time "):
+            try:
+                when = datetime.datetime.fromtimestamp(int(l[12:].strip()), datetime.timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ")
+            except (ValueError, OverflowError, OSError):
+                when = None
+    if author and author.lower() in ("not committed yet", ""):
+        return None, None
+    return author, when
+
+
+_PLAIN_NEG_RE = re.compile(r"(?i)\b(?P<neg>" + _NEG_VERBS.rstrip() + r")\s*(?P<rest>[A-Za-z][^\n`]*)")
+_PLAIN_STOP = set("""here there in on at unless because since for and or but when if so to from with without while
+until anywhere ever again please instead""".split())
+
+
+def _plain_command(rest, verb_is_run):
+    """'git push --force here.' -> 'git push --force' when it starts with a known CLI tool."""
+    out = []
+    for i, tok in enumerate(rest.split()):
+        end = bool(re.search(r"[.,;:!?]$", tok))
+        t = tok.rstrip(".,;:!?")
+        if not t or (i > 0 and t.lower() in _PLAIN_STOP) or len(out) >= 5:
+            break
+        if i == 0 and t not in KNOWN_COMMANDS:
+            return None
+        if i > 0 and not re.match(r"^[\w.\-=/:@~*]+$", t):
+            break
+        out.append(t)
+        if end:
+            break
+    if not out or (len(out) < 2 and not verb_is_run):
+        return None
+    return " ".join(out)
 
 
 def extract_from_text(lines):
@@ -109,6 +190,13 @@ def extract_from_text(lines):
                 verb_is_run = bool(re.search(r"(?i)\brun(?:ning)?\s+$", clean[:m.start(1) - 1]))
                 if _looks_like_command(m.group(1), verb_is_run):
                     hit = (m.group(1).strip(), None)
+                    break
+        if not hit:
+            for m in _PLAIN_NEG_RE.finditer(clean):
+                verb_is_run = bool(re.search(r"(?i)\brun(?:ning)?\b", m.group("neg")))
+                plain = _plain_command(m.group("rest"), verb_is_run)
+                if plain and _looks_like_command(plain, verb_is_run):
+                    hit = (plain, None)
                     break
         if hit:
             found.append((no, clean, hit[0], hit[1]))
@@ -131,14 +219,15 @@ def import_claude_md_guards(root, ledger):
         if pat in by_pat:
             continue
         alt = alt or _alternative_in(clean, cmd)
+        author, when = blame_line(root, rel, no)
         msg = ("Use `%s` instead of `%s`." % (alt, cmd)) if alt else ("Do not run `%s`; follow the rule in %s." % (cmd, rel))
         rule = {
             "id": store.new_id(ledger, clean),
             "type": "guard",
             "text": clean,
-            "why": _why_of(clean),
-            "who": "CLAUDE.md",
-            "when": store.now_iso(),
+            "why": _why_of(clean, rel, no),
+            "who": author or "CLAUDE.md",
+            "when": when or store.now_iso(),
             "source": {"kind": "claude-md", "quote": clean[:300], "session": "", "file": "%s:%d" % (rel, no)},
             "scope": {"paths": [], "tasks": [], "commands": []},
             "expires": None,

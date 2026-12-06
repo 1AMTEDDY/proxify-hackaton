@@ -25,7 +25,7 @@ def lint_file(root, rel, ledger=None):
             a, b = infos[i], infos[j]
             if a[3] and b[3] and a[3] != b[3] and dedupe.jaccard(a[4], b[4]) >= 0.5:
                 out.append('%s:%d contradicts line %d: "%s" vs "%s". Keep one.' % (rel, b[0], a[0], _t(a[1]), _t(b[1])))
-            elif dedupe.jaccard(a[2], b[2]) >= 0.7:
+            elif dedupe.soft_jaccard(a[2], b[2]) >= 0.7 and not _differ_by_identifier(a[1], b[1]):
                 out.append('%s:%d nearly duplicates line %d: "%s". Merge them.' % (rel, b[0], a[0], _t(b[1])))
     if ledger:
         for r in store.active_rules(ledger):
@@ -44,6 +44,12 @@ def lint_file(root, rel, ledger=None):
         if f not in uniq:
             uniq.append(f)
     return uniq
+
+
+def _differ_by_identifier(a, b):
+    """One differing number, path or `code` token makes two lines different rules, not paraphrases."""
+    ids = dedupe._identifier_tokens(a) | dedupe._identifier_tokens(b)
+    return bool((dedupe.tokset(a) ^ dedupe.tokset(b)) & ids)
 
 
 def _content(line):

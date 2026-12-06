@@ -36,13 +36,13 @@ A new rule that overlaps an active one replaces it, and the old one stays in his
 
 ### Stops a rule being broken again
 
-A rule can carry a forbid pattern, for a command or a path. A PreToolUse hook then denies the action and quotes the rule, the reason and who agreed it. It looks inside `bash -c "..."`, `eval` and `$(...)` too. When you correct Claude ("I told you, never force-push to main"), the rule goes straight to block mode. A line in `CLAUDE.md` such as "Never run `npm install` here. We use pnpm." is blocked on the first try, with "use pnpm" in the message.
+A rule can carry a forbid pattern, for a command or a path. A PreToolUse hook then denies the action and quotes the rule, the reason and who agreed it. It looks inside `bash -c "..."`, `eval` and `$(...)` too. When you correct Claude ("I told you, never force-push to main"), the hook tells Claude to escalate the matching rule, and the next break is denied. This only happens when Claude acts on that nudge. A line in `CLAUDE.md` such as "Never run `npm install` here. We use pnpm." is blocked on the first try, with "use pnpm" in the message.
 
 When Claude edits `CLAUDE.md` or a file in `.claude/rules/`, a hook checks the file straight away. It reports repeated lines, contradictions and stale references so Claude can fix them in the same turn.
 
 ## Permissions
 
-The plugin auto-approves one thing: its own CLI. When Claude runs `nsit ...` (or `python3 <plugin>/bin/nsit ...`), the PreToolUse hook answers "allow", so a headless or default-permission session can still save a rule. This applies only when the Bash command is nsit and nothing else. Claude sometimes writes `nsit ... || python3 <plugin>/bin/nsit ...` as a fallback, so nsit calls joined by `&&` or `||` count too, as long as every part is nsit. Anything else in the command, such as `;`, a single `|`, a backtick, `$(`, a redirect other than `2>&1`, or a newline outside quotes, means nothing is auto-approved and the normal permission flow runs. Every other command and tool is left to your usual settings.
+The plugin auto-approves one thing: its own CLI. When Claude runs bare `nsit ...`, or this plugin's own `bin/nsit` by its full path (with or without `python3` in front), the PreToolUse hook answers "allow", so a headless or default-permission session can still save a rule. This applies only when the Bash command is nsit and nothing else. Claude sometimes writes `nsit ... || python3 <plugin>/bin/nsit ...` as a fallback, so nsit calls joined by `&&` or `||` count too, as long as every part is nsit. Other paths do not count. That means `python3 nsit`, `./bin/nsit` and a copy of nsit somewhere else are all left to your usual settings. Anything else in the command, such as `;`, a single `|`, a backtick, `$(`, a redirect other than `2>&1`, or a newline outside quotes or inside double quotes, means nothing is auto-approved and the normal permission flow runs. Every other command and tool is left to your usual settings.
 
 ## Install
 
@@ -74,7 +74,7 @@ All paths are relative to the project you are working in.
 | `.claude/nsit/ledger.json` | The source of truth. Every rule with why, who, when, quote, scope, expiry and history. Commit it. |
 | `.claude/nsit/RULES.md` | Generated. The same rules in a form you can read. |
 | `.claude/nsit/ledger.json.corrupt-<time>` | Only if the ledger could not be read. The bad file is moved here and a fresh ledger starts. |
-| `.claude/nsit/state/` | Session-local things like pending flags, the lock file and the failure log (command and error label only). It has its own `.gitignore`, so git ignores it. |
+| `.claude/nsit/state/` | Local scratch files. It has its own `.gitignore`, so git ignores all of it. Files per session: `pending-*.json` (saved-or-skipped flags), `seen-*.json` (rules already shown), `nudged-*.json` (failures already nudged), `calls-*.json` (Bash call counter) and `ok-*.jsonl` (recent successful commands, redacted). Shared files: `session.json` (current session id), `head.txt` (last git HEAD checked), `failures.jsonl` (redacted command and error label only), `skips.jsonl` (skipped reminders), `errors.log` (hook tracebacks, so a hook never fails loudly) and the lock file. Session files older than 7 days are deleted at session start, and at most 50 are kept. |
 | `CLAUDE.md` | One managed block between `<!-- nsit:begin -->` and `<!-- nsit:end -->`. Active global rules and short lessons, one line each, at most 15 lines. Most violated and newest come first. Rules already written elsewhere in the file are left out. The plugin only creates or changes `CLAUDE.md` when there is at least one such rule. It touches nothing outside the block unless you accept a change. |
 | `.claude/rules/nsit-*.md` | One file per group of path-scoped rules, with `paths:` frontmatter, so Claude Code loads them only for matching files. |
 
@@ -105,9 +105,9 @@ nsit check | tidy [--apply] | render | skip --reason R
 
 ## Secrets
 
-Nothing secret should ever land on disk, so every write goes through one redaction module. It catches known token shapes (`sk-`, `ghp_`, `github_pat_`, `npm_`, `AKIA`, `xox`, private keys, URL credentials, Bearer tokens). It also catches `password=`, `token:` and `api_key=` style pairs, and long high-entropy strings.
+Every write goes through one redaction module, so secrets should not land on disk. No redactor is perfect, so treat this as a strong safety net and not a promise. It catches known token shapes (`sk-`, `ghp_`, `github_pat_`, `npm_`, `AKIA`, `xox`, private keys, URL credentials, Bearer tokens). It also catches `password=`, `token:` and `api_key=` style pairs, password flags such as `mysql -pVALUE`, `sshpass -p VALUE`, `docker login -p VALUE` and `--password VALUE` or `--token VALUE`, and long high-entropy strings. A command keeps its shape, for example `mysql -p[REDACTED] -h db`, so a lesson about it still works.
 
-It reads the project's `.env*` files too, only to find their values and remove them. Any value found there is redacted from text, reasons, quotes and commands. The failure log keeps only the redacted command and a short error label such as "command not found". It never keeps raw output. Phrases like "the password is X" and `curl -u user:pass` are caught too. The CLI rejects a rule whose text is a secret. The skill also tells Claude to describe where a secret lives ("the key is in `.env` as STRIPE_KEY") and never to copy it.
+It reads the project's `.env*` files too, only to find their values and remove them. Values of 6 or more characters are redacted from text, reasons, quotes and commands. Only the `.env*` files in the project root are read. The failure log keeps only the redacted command and a short error label such as "command not found". It never keeps raw output. Phrases like "the password is hunter", "use key X" and `curl -u user:pass` are caught too. Very long inputs are redacted in chunks, so a huge error message cannot make a hook time out. The CLI rejects a rule whose text is a secret. The skill also tells Claude to describe where a secret lives ("the key is in `.env` as STRIPE_KEY") and never to copy it.
 
 ## Network and model calls
 
@@ -115,7 +115,7 @@ None. The plugin is plain Python 3 standard library code run by hooks. It makes 
 
 ## Requirements
 
-`python3` (3.8 or newer) and `git`. No packages to install.
+`python3` (3.8 or newer) and `git`. No packages to install. `claude plugin validate` may warn that claude.ai refuses a `bin/` folder. That only matters for claude.ai. Claude Code uses it.
 
 ## Tests
 
@@ -127,9 +127,10 @@ python3 -m unittest discover -s solution/tests/unit
 
 Beyond the six jobs, I added a few things.
 
-- Warn, then block. A rule with an inferred forbid pattern first warns. The second break is denied. A user correction, or an explicit "never run `X`" line in `CLAUDE.md`, blocks on the first try.
-- Written rules become guards. At session start the plugin reads `CLAUDE.md` for lines like "never run `X`" and turns them into guards, so rules you wrote by hand get enforced too. `git push --force` also matches `git push origin main -f`.
+- Warn, then block. A rule with an inferred forbid pattern first warns. The second break is denied. A lesson from `nsit learn`, a user correction, or an explicit "never run `X`" line in `CLAUDE.md`, blocks on the first try.
+- Written rules become guards. At session start the plugin reads `CLAUDE.md` for lines like "never run `X`" and turns them into guards, so rules you wrote by hand get enforced too. `git push --force` also matches `git push origin main -f`, and `npm install` also matches `npm i`. A plain line such as "Never run git push --force here." works when it starts with a known tool name. Each guard takes its author and date from `git blame` when the line is committed, and its reason from the same line.
 - Stale references. `CLAUDE.md` lines that point at a path, script or make target that no longer exists are reported at session start and by `tidy`.
 - Auto drafts. Decisions and fixed failures are saved by the hooks themselves, then refined by Claude.
-- Squash merges and deleted branches count as merged. A branch that existed when the rule was made and is now gone from every ref ends the rule. So does a "Merge pull request" or "(#12)" commit on the default branch.
+- Merged branches end a rule. That means the branch tip is on the default branch, or a "Merge pull request" or "(#12)" commit names the branch. A branch that was deleted without either does not end the rule. It is marked stale, with the note "deleted without being merged; check if this rule still applies".
+- Newer wins. "Use yarn instead of npm" replaces an earlier "Use pnpm instead of npm". Two rules that differ by a number, a path or a module name stay separate.
 - Moved files. A stale `CLAUDE.md` path comes with a hint such as "moved to settings/app.yml?".

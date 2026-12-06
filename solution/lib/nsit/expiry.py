@@ -126,9 +126,23 @@ def check_branch_merged(root, branch, expires=None):
     if tip and not branch_tip(root, branch):
         if git(root, "merge-base", "--is-ancestor", tip, dtip)[0] == 0:
             return True, "branch %s merged into %s at %s" % (branch, dflt, tip[:7])
-        return True, ("branch %s existed when the rule was made and is now gone from local and remote refs "
-                      "(deleted after merging into %s)" % (branch, dflt))
+        # Gone from every ref and not merged as far as git can tell: check_stale reports it.
     return False, ""
+
+
+def branch_deleted_unmerged(root, expires):
+    """Reason when a recorded branch is gone and its tip never reached the default branch, else ''."""
+    expires = expires or {}
+    branch, tip = str(expires.get("value") or ""), expires.get("tip")
+    if expires.get("kind") != "branch-merged" or not tip or not is_git_repo(root):
+        return ""
+    dflt = default_branch(root)
+    dtip = _rev(root, dflt) if dflt else None
+    if not dtip or branch_tip(root, branch) or _mentions_merge(root, dflt, branch):
+        return ""
+    if git(root, "merge-base", "--is-ancestor", tip, dtip)[0] == 0:
+        return ""
+    return "branch %s was deleted without being merged; check if this rule still applies" % branch
 
 
 def _branch_had_commits(root, ref, default=False):
@@ -272,6 +286,9 @@ def _walk_files(root, cap):
 
 def check_stale(root, rule):
     """Return a reason string when the rule's anchors/paths are gone, else ''."""
+    gone = branch_deleted_unmerged(root, rule.get("expires"))
+    if gone:
+        return gone
     anchors = rule.get("anchors") or []
     if anchors and not any(os.path.exists(os.path.join(root, a)) for a in anchors):
         return "anchors no longer exist: " + ", ".join(anchors)
