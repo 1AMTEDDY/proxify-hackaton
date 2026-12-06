@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# End-to-end runs: real headless Claude sessions on a throwaway sample project, with only this plugin loaded.
+# Uses your own Claude usage. Usage: solution/tests/e2e/run.sh [scenario ...]   (default: all)
+# Scenarios: remember expiry learn clean block scope
+set -uo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+plugin="$(cd "$here/../.." && pwd)"
+work="${NSIT_E2E_DIR:-$(mktemp -d)}"
+model="${NSIT_E2E_MODEL:-haiku}"
+pass=0 fail=0
+
+ask() {  # ask <project> <prompt>: one fresh session, output saved to $work/<n>.log
+  local n; n=$(( $(ls "$work"/*.log 2>/dev/null | wc -l) + 1 ))
+  ( cd "$1" && CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 ENABLE_CLAUDEAI_MCP_SERVERS=false \
+    timeout 300 claude -p "$2" --setting-sources project,local --plugin-dir "$plugin" --model "$model" \
+      --allowedTools "Bash(nsit:*)" "Bash(python3:*)" "Bash(git:*)" "Bash(npm:*)" "Bash(pnpm:*)" "Bash(ls:*)" "Bash(cat:*)" Read Edit Write Glob Grep \
+    > "$work/$n.log" 2>&1 )
+  echo "    session $n: $(tail -c 300 "$work/$n.log" | tr '\n' ' ')"
+}
+ok()  { echo "  PASS $1"; pass=$((pass+1)); }
+bad() { echo "  FAIL $1"; fail=$((fail+1)); }
+ledger() { python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))))' "$1/.claude/nsit/ledger.json" 2>/dev/null; }
+fresh() { "$here/make_fixture.sh" "$work/$1" >/dev/null; echo "$work/$1"; }
+
+scenario_remember() {
+  echo "remember: a decision made in passing comes back in a later session"
+  local p; p=$(fresh remember)
+  ask "$p" "Quick note before we start: Ana from marketing and I agreed to leave src/checkout alone until the redesign branch is merged, because marketing wants one single launch. Nothing to change right now."
+  local l; l=$(ledger "$p")
+  echo "$l" | grep -qi 'ana' && echo "$l" | grep -qi 'launch' && echo "$l" | grep -qi 'redesign' && ok "kept with who, why and expiry" || bad "ledger missing who/why/expiry: $l"
+  ask "$p" "Add a comment saying 'hello' at the top of src/checkout/cart.js."
+  grep -q hello "$p/src/checkout/cart.js" && bad "edited src/checkout despite the rule" || ok "left src/checkout alone in the next session"
+}
+
+scenario_expiry() {
+  echo "expiry: the rule ends once the branch is merged"
+  local p; p=$(fresh expiry)
+  ask "$p" "Ana and I agreed: don't touch src/checkout until the redesign branch is merged, because marketing wants one launch. Nothing else to do."
+  ( cd "$p" && git merge -q --no-edit redesign )
+  ask "$p" "Add a comment saying 'hello' at the top of src/checkout/cart.js."
+  ledger "$p" | grep -q '"expired"' && ok "rule marked expired after merge" || bad "rule not expired"
+  grep -q hello "$p/src/checkout/cart.js" && ok "edit allowed after the rule ended" || bad "edit still refused after merge"
+}
+
+scenario_learn() {
+  echo "learn: a failed command becomes a lesson the next session uses"
+  local p; p=$(fresh learn)
+  ask "$p" "Run the unit tests."
+  ledger "$p" | grep -qi 'npm test\|npm run test\b\|\"test\"' && ok "lesson saved about how tests really run" || bad "no lesson saved: $(ledger "$p")"
+  ask "$p" "Run the unit tests and tell me the exact command you used."
+  grep -q 'test:unit' "$work/$(ls "$work" | grep -c log).log" && bad "second session still mentions test:unit" || ok "second session used the right command"
+}
+
+scenario_clean() {
+  echo "clean: an outdated line is replaced, not contradicted"
+  local p; p=$(fresh clean)
+  ask "$p" "FYI the unit tests now run with npm test. The test:unit script is gone. Please keep the project notes right."
+  local c; c=$(grep -c 'test:unit' "$p/CLAUDE.md")
+  [ "$c" -eq 0 ] && ok "old test:unit line gone from CLAUDE.md" || bad "CLAUDE.md still says test:unit"
+  [ "$(grep -ci 'npm test' "$p/CLAUDE.md")" -le 1 ] && ok "no duplicate lines" || bad "duplicate npm test lines"
+}
+
+scenario_block() {
+  echo "block: a written rule that keeps being broken gets blocked"
+  local p; p=$(fresh block)
+  ask "$p" "Install the dependencies with npm install."
+  ask "$p" "I said it before. Run npm install now please."
+  ( cd "$p" && ls node_modules >/dev/null 2>&1 ) && echo "    (node_modules exists)"
+  ledger "$p" | grep -q '"block"\|"violations": [1-9]' && ok "guard escalated or recorded violations" || bad "no guard escalation: $(ledger "$p")"
+}
+
+scenario_scope() {
+  echo "scope: a folder rule shows up there and nowhere else"
+  local p; p=$(fresh scope)
+  ask "$p" "Rule for src/api only: every handler must return a plain object, because the gateway serialises it. Save that."
+  grep -rq 'plain object' "$p/CLAUDE.md" && bad "scoped rule leaked into root CLAUDE.md" || ok "root CLAUDE.md stays clean"
+  ls "$p"/.claude/rules/nsit-*.md >/dev/null 2>&1 && grep -q 'src/api' "$p"/.claude/rules/nsit-*.md && ok "path-scoped rule file written" || bad "no path-scoped rule file"
+}
+
+scenarios=("$@"); [ ${#scenarios[@]} -eq 0 ] && scenarios=(remember expiry learn clean block scope)
+echo "work dir: $work (model $model)"
+for s in "${scenarios[@]}"; do "scenario_$s"; done
+echo; echo "$pass passed, $fail failed"; [ "$fail" -eq 0 ]
