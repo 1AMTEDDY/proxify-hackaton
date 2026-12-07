@@ -133,3 +133,57 @@ class CodexReviewTests(RepoCase):
         ok, why = expiry.check_version(self.root, "2.0")
         self.assertTrue(ok)
         self.assertIn("v2.0.0", why)
+
+
+class CodexReview2Tests(RepoCase):
+    files = {"README.md": "x", "pyproject.toml": '[project]\nname = "x"\nversion = "1.9.0"\n', "CLAUDE.md": "# P\n"}
+
+    def test_quoted_password_is_redacted(self):
+        from nsit import redact
+        out = redact.redact("Ana decided: use password is 'dragonfruit' until v2.0 ships", self.root)
+        self.assertNotIn("dragonfruit", out)
+        self.assertNotIn("hunter2", redact.redact('password: "hunter2"', self.root))
+        self.assertEqual(redact.redact("the password is required", self.root), "the password is required")
+
+    def test_prerelease_tag_does_not_end_version_rule(self):
+        from nsit import expiry
+        for t in ("v2.0.0-rc1", "2.0.0b1", "v2.0-beta"):
+            git(self.root, "tag", t)
+        self.assertFalse(expiry.check_version(self.root, "2.0")[0])
+        git(self.root, "tag", "v2.0.0")
+        self.assertTrue(expiry.check_version(self.root, "2.0")[0])
+
+    def test_env_guard_judges_each_segment(self):
+        run_cli(self.root, "learn", "--failed", "make test", "--works", "APP_ENV=test make test", "--why", "needs env")
+        deny = ["nsit list && make test", "make test && nsit list", "echo APP_ENV=test; make test",
+                "APP_ENV=test true; make test", "export APP_ENV=test; unset APP_ENV; make test", 'bash -c "make test"']
+        allow = ["APP_ENV=test make test", "export APP_ENV=test && make test", "env APP_ENV=test make test",
+                 "APP_ENV=test make test 2>&1 | tail", "nsit list && APP_ENV=test make test", "make test-all"]
+        for n, cmd in enumerate(deny):
+            rc, parsed, o, e = pre_bash(self.root, cmd, session="d%d" % n)
+            self.assertIn('"deny"', o, cmd)
+        for n, cmd in enumerate(allow):
+            rc, parsed, o, e = pre_bash(self.root, cmd, session="a%d" % n)
+            self.assertNotIn('"deny"', o, cmd)
+
+
+class ExplainTests(RepoCase):
+    files = {"README.md": "x", "app/generated/schema.py": "x\n",
+             "CLAUDE.md": "# P\n- Never edit files in `app/generated/` by hand. Run `make gen` instead.\n"}
+
+    def test_explain_is_read_only_and_says_why(self):
+        session_start(self.root)
+        run_cli(self.root, "learn", "--failed", "make test", "--works", "APP_ENV=test make test", "--why", "needs env")
+        before = read(self.root, ".claude/nsit/ledger.json")
+        rc, out, err = run_cli(self.root, "explain", "make test")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("BLOCKED", out)
+        self.assertIn("APP_ENV=test make test", out)
+        rc, out, err = run_cli(self.root, "explain", "APP_ENV=test make test")
+        self.assertIn("Allowed", out)
+        rc, out, err = run_cli(self.root, "explain", "app/generated/schema.py")
+        self.assertIn("BLOCKED", out)
+        self.assertIn("generated", out)
+        rc, out, err = run_cli(self.root, "explain", "README.md")
+        self.assertIn("Path: README.md", out)
+        self.assertEqual(read(self.root, ".claude/nsit/ledger.json"), before)

@@ -562,6 +562,53 @@ def run_full_check(root, ledger, quiet_import=False):
     return changes, notes
 
 
+def cmd_explain(args, root):
+    """Read-only: which rules apply to a path or command, and would the hooks allow, warn or block it."""
+    target = (args.target or "").strip()
+    if not target:
+        raise CliError("nsit explain: give a path or a command, e.g. nsit explain app/generated/x.py", 2)
+    is_cmd = args.cmd or (not args.path and (" " in target or not (
+        "/" in target or os.path.exists(os.path.join(root, target)) or re.match(r"^[\w.\-]+\.\w{1,5}$", target))))
+    ledger = store.load(root)
+    if is_cmd:
+        hits = guards.evaluate_bash(ledger, target)
+        cand = scope.paths_in_command(target, root)
+        print("Command: %s" % target)
+    else:
+        rp = scope.rel_path(root, target)
+        hits = guards.evaluate_path(ledger, root, rp)
+        cand = [rp]
+        print("Path: %s" % rp)
+    if hits:
+        for r, what in hits:
+            enf = r.get("enforce") or {}
+            block = enf.get("mode") == "block" or int(r.get("violations") or 0) >= 1
+            print("  %s by %s (matched `%s`)" % ("BLOCKED" if block else "WARNED, blocked on the next try",
+                                                r["id"], _trim(what, 60)))
+            print("    rule: %s" % r.get("text", ""))
+            print("    why:  %s" % (r.get("why") or "(none recorded)"))
+            print("    from: %s, %s" % (r.get("who"), (r.get("when") or "")[:10]))
+            if enf.get("message"):
+                print("    do instead: %s" % enf["message"])
+    else:
+        print("  Allowed: no guard matches.")
+    scoped = []
+    for r in store.active_rules(ledger):
+        if scope.is_global(r) or any(r is h for h, _ in hits):
+            continue
+        if any(scope.match_path(r, p) for p in cand if p) or (is_cmd and scope.match_command(r, target)):
+            scoped.append(r)
+    if scoped:
+        print("  Scoped rules Claude is shown here:")
+        for r in scoped:
+            print("    - [%s] %s (why: %s; %s, %s)" % (r["id"], _trim(r.get("text", ""), 100),
+                                                     _trim(r.get("why") or "none", 80), r.get("who"),
+                                                     (r.get("when") or "")[:10]))
+    n_global = len([r for r in store.active_rules(ledger) if scope.is_global(r)])
+    print("  Global rules in force everywhere: %d (see CLAUDE.md)" % n_global)
+    return 0
+
+
 def cmd_check(args, root):
     with store.Lock(root):
         ledger = store.load(root)
@@ -735,6 +782,11 @@ def build_parser():
     s.set_defaults(fn=cmd_escalate)
     s = sub.add_parser("check")
     s.set_defaults(fn=cmd_check)
+    s = sub.add_parser("explain", help="read-only: which rules apply to a path or command, and would it be blocked")
+    s.add_argument("target")
+    s.add_argument("--path", action="store_true", help="treat the target as a path")
+    s.add_argument("--cmd", action="store_true", help="treat the target as a shell command")
+    s.set_defaults(fn=cmd_explain)
     s = sub.add_parser("tidy")
     s.add_argument("--apply", action="store_true")
     s.set_defaults(fn=cmd_tidy)

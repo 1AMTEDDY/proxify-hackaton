@@ -213,6 +213,9 @@ def _tag_reached(root, target):
     for t in (out.splitlines() if rc == 0 else []):
         if not re.match(r"^[vV]?\d", t.strip()):
             continue
+        # v2.0.0-rc1, 2.0.0b1, v2.0-beta: a pre-release is not the release, so it ends nothing.
+        if re.search(r"(?i)(?:[-_.+]|\d)(?:rc|alpha|beta|a|b|pre|dev|preview|snapshot)\d*(?:$|[-_.+])", t.strip()):
+            continue
         a = _ver_tuple(t)
         if not a:
             continue

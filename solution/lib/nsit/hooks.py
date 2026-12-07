@@ -374,8 +374,6 @@ def on_pre_tool(root, data):
     if not have_ledger(root):
         return None
     sid = session_id(data)
-    if tool == "Bash" and scope.is_nsit_cli(command):
-        return None
     deny, warns, matched_rules = None, [], []
     with store.Lock(root):
         ledger = store.load(root)

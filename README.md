@@ -86,6 +86,7 @@ All paths are relative to the project you are working in.
 | `/never-say-it-twice:rules` | Show the rules active right now, after an expiry check. |
 | `/never-say-it-twice:forget <id or words>` | Retire a rule and keep the reason. |
 | `/never-say-it-twice:tidy` | Lint the `CLAUDE.md` files and propose edits. |
+| `nsit explain <path or command>` | Read-only. Shows whether the hooks would allow, warn or block it, which rule decides and why, and the scoped rules Claude would be shown there. Handy for checking a rule before you rely on it. |
 
 There is also a `remember` skill. Claude uses it by itself when it hears a decision, a correction, or a fix.
 

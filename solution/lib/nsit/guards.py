@@ -410,11 +410,28 @@ def warn_text(rule, what):
              _who_when(rule, rule.get("source") or {}), enf.get("message") or rule.get("text", "")))
 
 
+def _is_nsit_segment(seg):
+    """`nsit ...` or `[python3] <path>/bin/nsit ...`: the plugin's own CLI, whose arguments are only text."""
+    toks = scope.command_tokens(scope.normalize_segment(seg))
+    if toks and toks[0].rsplit("/", 1)[-1].startswith("python") and len(toks) > 1:
+        toks = toks[1:]
+    return bool(toks) and (toks[0] == "nsit" or toks[0].endswith("/bin/nsit"))
+
+
 def evaluate_bash(ledger, command):
-    """-> list of (rule, matched_segment) whose forbid_command matches the command."""
-    if not command or scope.is_nsit_cli(command):
+    """-> list of (rule, matched_segment) whose forbid_command matches a segment that really runs.
+
+    Each segment is judged on its own: an `nsit` call next to it does not excuse it, and a setting only counts
+    when it really reaches that segment (a VAR=x prefix, `env VAR=x`, or an earlier `export` not undone)."""
+    if not command:
         return []
-    segs = scope.command_segments(command)
+    raw = scope.split_segments(command)
+    units = []  # (index of the top-level segment, segment text to match)
+    for i, rs in enumerate(raw):
+        if _is_nsit_segment(rs):
+            continue
+        for k, sg in enumerate(scope.command_segments(rs)):
+            units.append((i, sg, k == 0))
     hits = []
     for r in ledger["rules"]:
         if r.get("status") != "active":
@@ -426,29 +443,44 @@ def evaluate_bash(ledger, command):
             rx = re.compile(pat)
         except re.error:
             continue
-        if _is_the_fix(r, command):
-            continue
-        for sg in segs:
-            if rx.search(sg):
+        for i, sg, top in units:
+            if rx.search(sg) and not _is_the_fix(r, raw, i if top else None, command):
                 hits.append((r, sg))
                 break
     return hits
 
 
-def _is_the_fix(rule, command):
-    """True when the command carries the working form a lesson names (same settings or steps): never deny it."""
+def _settings_reaching(raw, i):
+    """VAR=value settings in force for top-level segment i: its own prefix plus earlier exports not unset."""
+    from . import lessons
+    have = {}
+    for seg in raw[:i]:
+        seg = lessons.strip_redirects(seg).strip()
+        m = re.match(r"^export\s+(.*)$", seg)
+        if m:
+            for w in m.group(1).split():
+                if "=" in w and w.split("=", 1)[0].isidentifier():
+                    have[w.split("=", 1)[0]] = w
+            continue
+        m = re.match(r"^unset\s+(.*)$", seg)
+        if m:
+            for name in m.group(1).split():
+                have.pop(name, None)
+    for w in lessons.assignments(lessons.strip_redirects(raw[i])):
+        have[w.split("=", 1)[0]] = w
+    return set(have.values())
+
+
+def _is_the_fix(rule, raw, i, command):
+    """True when this segment runs in the working form a lesson names: never deny it."""
     works = ((rule.get("enforce") or {}).get("works") or "").strip()
     if rule.get("type") != "lesson" or not works:
         return False
     from . import lessons
-    if " ".join(works.split()) in " ".join(command.split()):
-        return True
     want = set(a for seg in lessons.segments(works) for a in lessons.assignments(seg))
     if want:
-        have = set(a for seg in lessons.segments(command) for a in lessons.assignments(seg))
-        have |= set(w for seg in lessons.segments(command) for w in seg.split() if "=" in w and w.split("=")[0].isidentifier())
-        return want <= have
-    return False
+        return i is not None and want <= _settings_reaching(raw, i)
+    return " ".join(works.split()) in " ".join(command.split())
 
 
 def evaluate_path(ledger, root, file_path):

@@ -40,7 +40,7 @@ _SAYS_RE = re.compile(
     r"(?:[ \t]{1,5}(?:is|was|are)[ \t]{1,5}|[ \t]{0,5}[=:][ \t]{0,5})"
     r"|(?:pass(?:word|wd|phrase)|secret|token|api[ _-]?key|access[ _-]?key|private[ _-]?key)[ \t]{1,5}to[ \t]{1,5}"
     r"|\b(?:use|using|with)[ \t]{1,5}(?:the[ \t]{1,5})?(?:api[ _-]?)?key[ \t]{1,5})"
-    r"([^\s\"',;]{3,300})")
+    r"([\"']?[^\s\"',;]{3,300}[\"']?)")
 _SAYS_PLAIN_OK = set("""the a an to not in on of for and or that this it its is be are was were set stored store
 missing required expired expire invalid wrong used use using case value empty blank none null unset undefined same
 different rotated rotate stale old new shared short long hardcoded read ignored loaded exposed checked committed
@@ -182,6 +182,9 @@ def _redact_chunk(text, values):
             val = m.group(2)
             if PLACEHOLDER in val:
                 return m.group(0)
+            quoted = val[:1] in "\"'"
+            if quoted:  # a quoted value is a value, never a state word: redact it, quotes and all
+                return m.group(1) + PLACEHOLDER
             core = val.rstrip(".!?)]}")
             tail = val[len(core):]
             low = core.lower()
