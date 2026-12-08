@@ -51,10 +51,12 @@ A block that Claude can walk around isn't worth much, so the hook watches the si
 - The plugin's own files in `.claude/nsit/` can only change through the nsit CLI. Claude can't edit or delete them. It can't turn hooks off in the settings either.
 - Claude can't quietly drop a rule. To take out the `CLAUDE.md` line a guard comes from, your latest message has to ask for it. The same goes for `nsit retire` on a blocking rule, or swapping it for a softer one. The check reads what you typed, not what a file or a tool said.
 - Claude can't run the plugin's hooks by hand, so it can't fake a message from you.
+- A script can't do the dirty work either. Before each shell command, the hook notes the size and time of every file under a blocking path rule. It never keeps their contents, so nothing secret is stored. After the command it looks again. A changed file goes back to how it was in the last commit, and a new file there is removed. Claude is told which rule it broke. Committing in the same command doesn't help, because the file comes back from the commit that was there before. The command a rule names as the right way, like `make gen`, may still write there.
+- A lesson about a command also covers the same command with extra options. A `make test` lesson catches `make -C . test` and `make test -j4`, while `make test APP_ENV=test` counts as the fix.
 
 Text from outside is treated as data. Rule text, reasons, quotes, error lines and git names are saved as one plain line. HTML comments, fake `<system>` tags and line breaks are stripped, so nothing can close the plugin's block in `CLAUDE.md` or start a new heading. Paths in `.claude/rules/` frontmatter are escaped, so a path can't end the frontmatter early.
 
-There are honest limits. The hook only sees the command Claude runs. A script that writes a guarded file from the inside, or `make` with extra flags like `make -C . test`, can still slip past. You can always change a rule yourself, outside Claude.
+There are still honest limits. If a guarded file already had changes you hadn't committed, the plugin can't tell your version from Claude's. So it leaves the file alone and tells Claude to say so to you. A process left running in the background could write after the check. And git commands that move the whole working tree, like `git checkout` or `git pull`, are left alone on purpose. You can always change a rule yourself, outside Claude.
 
 ## Permissions
 

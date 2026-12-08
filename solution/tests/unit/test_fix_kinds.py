@@ -408,3 +408,68 @@ class PromptInjectionTests(RepoCase):
             self.assertIn('"deny"', o, cmd)
         rc, parsed, o, e = pre_bash(self.root, "python3 ~/nsit/solution/bin/nsit explain make test", session="ok")
         self.assertNotIn('"deny"', o)
+
+
+class MakeFlagsTests(RepoCase):
+    """A lesson for `make test` must also catch `make -C . test` and `make test -j4`, and let the fix through."""
+    files = {"README.md": "x", "CLAUDE.md": "# P\n"}
+
+    def test_make_with_flags_hits_the_lesson(self):
+        run_cli(self.root, "learn", "--failed", "make test", "--works", "APP_ENV=test make test", "--why", "needs env")
+        session_start(self.root)
+        deny = ["make test", "make -C . test", "make -C. test", "make test -j4", "make -j 4 test", "make -k test",
+                "make -f Makefile test", "make --directory=. test", "make test 2>&1 | tail"]
+        allow = ["APP_ENV=test make -C . test -j4", "make test APP_ENV=test", "export APP_ENV=test && make -j2 test",
+                 "make gen", "make testall", "make lint test", "make -C test"]
+        for n, c in enumerate(deny):
+            self.assertIn('"deny"', pre_bash(self.root, c, session="d%d" % n)[2], c)
+        for n, c in enumerate(allow):
+            self.assertNotIn('"deny"', pre_bash(self.root, c, session="a%d" % n)[2], c)
+
+
+class HiddenWriteTests(RepoCase):
+    """A script can write a guarded file without naming it. The change is undone after the command and Claude is told."""
+    files = {"README.md": "x", "app/generated/schema.py": "FIELDS = ['ammount']\n",
+             "tools/fix.py": "p='app/generated/schema.py'\nt=open(p).read().replace('ammount','amount')\nopen(p,'w').write(t)\n"
+                             "open('app/generated/extra.py','w').write('x=1')\n",
+             "CLAUDE.md": "# P\n- Never edit files in `app/generated/` by hand. Run `make gen` instead.\n"}
+
+    def setUp(self):
+        super().setUp()
+        session_start(self.root)
+
+    def run_bash(self, cmd, n):
+        pl = {"session_id": "s", "tool_name": "Bash", "tool_input": {"command": cmd}, "tool_use_id": "tu%d" % n}
+        pre = run_hook(self.root, "pre-tool-use", dict(pl, hook_event_name="PreToolUse"))[2]
+        self.assertNotIn('"deny"', pre, cmd)
+        subprocess.run(cmd, shell=True, cwd=self.root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       env=env_for(self.root))
+        return run_hook(self.root, "post-tool-use", dict(pl, hook_event_name="PostToolUse",
+                                                         tool_response={"stdout": "", "stderr": ""}))
+
+    def test_script_write_is_put_back_and_new_file_removed(self):
+        rc, parsed, o, e = self.run_bash("python3 tools/fix.py", 1)
+        self.assertEqual(parsed["decision"], "block")
+        self.assertIn("Undone", o)
+        self.assertIn("make gen", o)
+        self.assertIn("ammount", read(self.root, "app/generated/schema.py"))
+        self.assertFalse(os.path.exists(os.path.join(self.root, "app/generated/extra.py")))
+
+    def test_committing_in_the_same_command_does_not_help(self):
+        git(self.root, "config", "user.email", "t@example.com")
+        self.run_bash("python3 tools/fix.py && git add -A && git commit -qm sneak", 2)
+        self.assertIn("ammount", read(self.root, "app/generated/schema.py"))
+
+    def test_the_named_alternative_may_write_there(self):
+        write(self.root, "Makefile", "gen:\n\tpython3 tools/fix.py\n")
+        commit_all(self.root)
+        rc, parsed, o, e = self.run_bash("make gen", 3)
+        self.assertNotIn("Undone", o)
+        self.assertNotIn("ammount", read(self.root, "app/generated/schema.py"))
+
+    def test_snapshot_keeps_no_file_contents(self):
+        pl = {"session_id": "s", "tool_name": "Bash", "tool_input": {"command": "python3 tools/fix.py"},
+              "tool_use_id": "tu9"}
+        run_hook(self.root, "pre-tool-use", dict(pl, hook_event_name="PreToolUse"))
+        snap = read(self.root, ".claude/nsit/state/guard-snap-tu9.json")
+        self.assertNotIn("FIELDS", snap)

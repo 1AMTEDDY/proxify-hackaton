@@ -403,6 +403,11 @@ def on_pre_tool(root, data):
                 warns.append(guards.warn_text(r, what))
         if not deny:
             deny = protect.check(ledger, root, tool, ti, command)
+        if tool == "Bash" and not deny:
+            try:
+                protect.snapshot(ledger, root, sid, data.get("tool_use_id"), command)
+            except Exception:
+                store.log_error(root, "guard snapshot")
         if store.dumps(ledger) != before:
             store.save(root, ledger)
             render.render_all(root, ledger)
@@ -519,6 +524,10 @@ def on_edit_tool(root, data):
 
 def on_post_failure(root, data, event="PostToolUseFailure"):
     """`event` is the hook that called us: Claude Code rejects output that names a different event."""
+    if event == "PostToolUseFailure":
+        undone = undo_hidden_writes(root, data, event)
+        if undone:
+            return undone
     ti = data.get("tool_input") or {}
     command = ti.get("command") or ""
     if (data.get("tool_name") != "Bash") or not command or scope.is_nsit_cli(command) or data.get("is_interrupt"):
@@ -576,7 +585,30 @@ def piped_failure(command, text):
     return False
 
 
+def undo_hidden_writes(root, data, event):
+    """A script or recipe wrote a guarded file without naming it: put it back and tell Claude."""
+    if data.get("tool_name") != "Bash" or not have_ledger(root):
+        return None
+    try:
+        msg = protect.verify(root, session_id(data), data.get("tool_use_id"), (data.get("tool_input") or {}).get("command") or "")
+    except Exception:
+        store.log_error(root, "guard verify")
+        return None
+    if not msg:
+        return None
+    from . import render
+    render.render_all(root, store.load(root))
+    out = out_context(event, msg)
+    if event == "PostToolUse":
+        out["decision"] = "block"
+        out["reason"] = msg
+    return out
+
+
 def on_post_tool(root, data):
+    undone = undo_hidden_writes(root, data, "PostToolUse")
+    if undone:
+        return undone
     if data.get("tool_name") in EDIT_TOOLS:
         return on_edit_tool(root, data)
     if data.get("tool_name") != "Bash":

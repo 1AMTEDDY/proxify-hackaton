@@ -222,3 +222,162 @@ def check(ledger, root, tool, ti, command):
     if "disableAllHooks" in command and not person_asked(root):
         return "Blocked: turning hooks off would switch off the project's rules. Ask the person to do it themselves."
     return None
+
+
+# ------------------------------------------------------------------ writes the hook cannot see
+
+# A script, a Makefile recipe or a program can write a guarded file without naming it on the command line. So
+# before each shell command the size and time of every file under a blocking path rule are noted (never their
+# contents, so nothing secret is kept), and after it they are compared. A changed file is put back from git when it
+# matched the last commit before the command; a new file under the guarded path is removed. Claude is told why.
+
+SNAP_CAP = 3000
+# git commands that move the whole working tree; restoring files after them would fight the person's checkout
+_TREE_MOVES_RE = re.compile(r"(?:^|[;&|(]\s*)git\s+(?:-C\s+\S+\s+)?(?:checkout|switch|pull|merge|rebase|reset|stash|"
+                            r"cherry-pick|revert|bisect|worktree)\b")
+
+
+def _snap_name(sid, tool_use_id):
+    return "guard-snap-%s.json" % store.safe_session(tool_use_id or sid)
+
+
+def _blocking_path_rules(ledger):
+    return [r for r in ledger.get("rules", []) if r.get("status") == "active"
+            and (r.get("enforce") or {}).get("forbid_path") and (r.get("enforce") or {}).get("mode") == "block"]
+
+
+def _alternatives(rule):
+    """Commands a path rule says to use instead (`make gen`): running them may write there."""
+    enf = rule.get("enforce") or {}
+    text = " ".join([enf.get("message") or "", rule.get("text") or ""])
+    return [c.strip() for c in re.findall(r"`([^`\n]+)`", text) if " " in c.strip() or c.strip() in ("make",)]
+
+
+def _git_dirty(root):
+    import subprocess
+    try:
+        p = subprocess.run(["git", "-C", root, "status", "--porcelain", "-z", "--untracked-files=all"],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3)
+        if p.returncode != 0:
+            return None
+    except Exception:
+        return None
+    out = set()
+    for e in p.stdout.decode("utf-8", "replace").split("\0"):
+        if len(e) > 3:
+            out.add(e[3:])
+    return out
+
+
+def _stat(root, rel):
+    try:
+        st = os.stat(os.path.join(root, rel))
+        return [st.st_mtime_ns, st.st_size]
+    except OSError:
+        return None
+
+
+def snapshot(ledger, root, sid, tool_use_id, command):
+    """Note the guarded files before a shell command runs."""
+    name = _snap_name(sid, tool_use_id)
+    rules = []
+    if command and not _TREE_MOVES_RE.search(command):
+        flat = " ".join(command.split())
+        rules = [r for r in _blocking_path_rules(ledger)
+                 if not any(" ".join(a.split()) in flat for a in _alternatives(r))]
+    if not rules:
+        try:
+            os.remove(store.state_path(root, name))
+        except OSError:
+            pass
+        return
+    from . import expiry
+    expiry._walk_cache.clear()
+    files, _ = expiry.walk_files(root)
+    globs = {r["id"]: r["enforce"]["forbid_path"] for r in rules}
+    seen = {}
+    for f in files:
+        if any(scope.glob_match(g, f) for g in globs.values()):
+            seen[f] = _stat(root, f)
+            if len(seen) >= SNAP_CAP:
+                break
+    dirty = _git_dirty(root)
+    import subprocess
+    try:
+        head = subprocess.run(["git", "-C", root, "rev-parse", "--verify", "-q", "HEAD"], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=3, universal_newlines=True).stdout.strip()
+    except Exception:
+        head = ""
+    store.write_json(root, name, {"command": command[:500], "globs": globs, "files": seen,
+                                  # a commit id, not a secret: grouped so the secret filter leaves it alone
+                                  "head": "-".join(head[i:i + 8] for i in range(0, len(head), 8)),
+                                  "dirty": sorted(set(seen) & dirty) if dirty is not None else None})
+
+
+def verify(root, sid, tool_use_id, command):
+    """After a shell command: undo changes to guarded files. -> message for Claude, or None."""
+    import subprocess
+    path = store.state_path(root, _snap_name(sid, tool_use_id))
+    snap = store.read_json(path, None)
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    if not isinstance(snap, dict) or not snap.get("globs") or (command and snap.get("command") != command[:500]):
+        return None
+    from . import expiry, guards
+    expiry._walk_cache.clear()
+    before = snap.get("files") or {}
+    dirty = snap.get("dirty")
+    files, _ = expiry.walk_files(root)
+    globs = snap["globs"]
+    now = set(f for f in files if any(scope.glob_match(g, f) for g in globs.values()))
+    touched = [f for f in before if _stat(root, f) != before[f]] + sorted(now - set(before))
+    if not touched:
+        return None
+    put_back, removed, stuck = [], [], []
+    for f in touched:
+        full = os.path.join(root, f)
+        if f not in before:
+            try:
+                os.remove(full)
+                removed.append(f)
+            except OSError:
+                stuck.append(f)
+            continue
+        if dirty is None or f in dirty or not snap.get("head"):
+            stuck.append(f)
+            continue
+        try:
+            p = subprocess.run(["git", "-C", root, "show", snap["head"].replace("-", "") + ":" + f], stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, timeout=3)
+            if p.returncode != 0:
+                stuck.append(f)
+                continue
+            os.makedirs(os.path.dirname(full) or root, exist_ok=True)
+            with open(full, "wb") as fh:
+                fh.write(p.stdout)
+            put_back.append(f)
+        except Exception:
+            stuck.append(f)
+    with store.Lock(root):
+        ledger = store.load(root)
+        hit = None
+        for r in ledger.get("rules", []):
+            if r.get("id") in globs and any(scope.glob_match(globs[r["id"]], f) for f in touched):
+                hit = r
+                guards.apply_violation(r)
+                break
+        store.save(root, ledger)
+    if hit is None:
+        return None
+    what = "the change `%s` made to %s" % (" ".join(command.split())[:80], ", ".join(touched[:3]))
+    msg = guards.deny_reason(hit, what).replace("Blocked: ", "Undone: ", 1)
+    done = []
+    if put_back:
+        done.append("Put back as it was in the last commit: %s" % ", ".join(put_back[:5]))
+    if removed:
+        done.append("Removed new files: %s" % ", ".join(removed[:5]))
+    if stuck:
+        done.append("Could not undo %s, because it already had changes before this command. Tell the person" % ", ".join(stuck[:5]))
+    return msg + " " + ". ".join(done) + "."

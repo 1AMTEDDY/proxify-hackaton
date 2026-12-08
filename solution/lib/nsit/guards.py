@@ -75,10 +75,25 @@ def _word_pattern(words, i):
     return re.escape(w)
 
 
+_ARG = r"[^\s|;&<>]"
+# Extra options a lesson's command may carry and still be the same command: `make -C . test`, `make test -j4`,
+# `pytest -q`. Make also takes a value after a short flag (`-C dir`, `-f file`) and VAR=value arguments.
+_GEN_OPTS = r"(?:\s+--?[A-Za-z][\w\-]*(?:=" + _ARG + r"+)?)*"
+_MAKE_OPTS = (r"(?:\s+(?:-[CfIoW]\s*" + _ARG + r"+|-[jl]\s*[\d.]*|-(?![CfIoWjl])[A-Za-z]+|"
+              r"--[\w\-]+(?:=" + _ARG + r"+)?|[A-Za-z_]\w*=" + _ARG + r"*))*")
+MAKE_HEADS = ("make", "gmake")
+
+
 def exact_regex(cmd):
-    """Regex matching exactly this command line (whitespace-flexible), nothing longer than trailing redirects
-    such as `2>&1` or `> out.log`, which change where output goes, not what runs."""
-    return "^" + r"\s+".join(re.escape(t) for t in cmd.split()) + r"(?:\s+\d*(?:>>?|<)&?\s*[^\s|;&]+)*\s*$"
+    """Regex matching this command line (whitespace-flexible), with extra options anywhere after the program name
+    (`make -C . test`, `make test -j4`) and trailing redirects such as `2>&1` or `> out.log`, which change where
+    output goes, not what runs. Other extra words (a different target or file) do not match."""
+    toks = cmd.split()
+    if not toks:
+        return "^$"
+    opts = _MAKE_OPTS if toks[0].rsplit("/", 1)[-1] in MAKE_HEADS else _GEN_OPTS
+    body = re.escape(toks[0]) + opts + "".join(r"\s+" + re.escape(t) + opts for t in toks[1:])
+    return "^" + body + r"(?:\s+\d*(?:>>?|<)&?\s*[^\s|;&]+)*\s*$"
 
 
 def _alternative_in(clean, cmd):
@@ -507,8 +522,16 @@ def _settings_reaching(raw, i):
         if m:
             for name in m.group(1).split():
                 have.pop(name, None)
-    for w in lessons.assignments(lessons.strip_redirects(raw[i]).lstrip("({ \t")):
+    own = lessons.strip_redirects(raw[i]).lstrip("({ \t")
+    for w in lessons.assignments(own):
         have[w.split("=", 1)[0]] = w
+    # make exports VAR=value given as an argument to its recipes: `make test APP_ENV=test` works too
+    toks = own.split()
+    k = len(lessons.assignments(own))
+    if len(toks) > k and toks[k].rsplit("/", 1)[-1] in MAKE_HEADS:
+        for w in toks[k + 1:]:
+            if "=" in w and w.split("=", 1)[0].isidentifier():
+                have[w.split("=", 1)[0]] = w
     return set(have.values())
 
 
