@@ -2,6 +2,8 @@
 
 A Claude Code plugin that gives a project a memory.
 
+Demo video (3 minutes): https://youtu.be/-fLBROeZ6kQ
+
 Every session starts from zero. You say "leave that page alone until the redesign is merged" on Monday, and on Tuesday Claude edits it. I built this plugin so that remark gets kept once, with the reason, and comes back when it matters.
 
 Claude does the thinking. The plugin gives it a small CLI called `nsit`, hooks that nudge it to use the CLI at the right time, and hooks that enforce what was agreed.
