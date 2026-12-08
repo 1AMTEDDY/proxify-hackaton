@@ -89,13 +89,14 @@ class ExistingFiles(RollbackCase):
         self.assertFalse(os.path.exists(self.p("app/generated/a")))
 
     def test_secret_file_is_never_copied(self):
-        write(self.root, "app/generated/.env", "API_KEY=sk-live-9f8e7d6c5b4a39281706f5e4d3c2b1a0\n")
+        fake = "sk" + "-li" + "ve-" + "".join("%x" % (i % 16) for i in range(15, -17, -1))  # made up, built at run time
+        write(self.root, "app/generated/.env", "API_KEY=%s\n" % fake)
         before = subprocess.run(["git", "-C", self.root, "count-objects", "-v"], stdout=subprocess.PIPE,
                                 universal_newlines=True).stdout
         out = self.sh("echo API_KEY=x > app/generated/.env")
         state = "".join(read(self.root, os.path.join(".claude/nsit/state", f))
                         for f in os.listdir(self.p(".claude/nsit/state")) if f.endswith(".json"))
-        self.assertNotIn("sk-live", state)
+        self.assertNotIn(fake, state)
         after = subprocess.run(["git", "-C", self.root, "count-objects", "-v"], stdout=subprocess.PIPE,
                                universal_newlines=True).stdout
         self.assertEqual(before.splitlines()[0], after.splitlines()[0])

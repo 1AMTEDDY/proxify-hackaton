@@ -766,6 +766,29 @@ def normalize_event(name):
     return re.sub(r"[^a-z]", "", (name or "").lower())
 
 
+_TEXT_FIELDS = ("prompt", "session_id", "tool_name", "hook_event_name", "error", "source", "tool_use_id")
+
+
+def clean_input(data):
+    """Fields of the wrong type are dropped, so a malformed event is ignored instead of tripping a handler."""
+    for k in _TEXT_FIELDS:
+        if k in data and not isinstance(data[k], str):
+            data.pop(k)
+    ti = data.get("tool_input")
+    if ti is not None and not isinstance(ti, dict):
+        data.pop("tool_input")
+    elif isinstance(ti, dict):
+        for k in ("command", "file_path", "notebook_path", "old_string", "new_string", "content"):
+            if k in ti and not isinstance(ti[k], str):
+                ti.pop(k)
+        if "edits" in ti and not isinstance(ti["edits"], list):
+            ti.pop("edits")
+    tr = data.get("tool_response")
+    if tr is not None and not isinstance(tr, (dict, str)):
+        data.pop("tool_response")
+    return data
+
+
 def run(event_arg):
     root = None
     try:
@@ -776,6 +799,7 @@ def run(event_arg):
             data = {}
         if not isinstance(data, dict):
             data = {}
+        data = clean_input(data)
         root = store.resolve_root(data.get("cwd") if isinstance(data.get("cwd"), str) else None)
         key = normalize_event(event_arg) or normalize_event(data.get("hook_event_name"))
         handler = HANDLERS.get(key)

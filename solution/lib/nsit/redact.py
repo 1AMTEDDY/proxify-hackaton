@@ -32,15 +32,17 @@ _KV_RE = re.compile(
     r"(?i)([A-Za-z0-9_.\-]{0,40}" + _SECRET_WORDS + r"[A-Za-z0-9_.\-]{0,40}[\"']?[ \t]{0,20}[:=][ \t]{0,20})"
     r"(\"[^\"\n]{0,500}\"|'[^'\n]{0,500}'|[^\s\"',;]{1,500})"
 )
-_KV_QUICK = re.compile(r"(?i)pass|secret|token|key|credential")
+_KV_QUICK = re.compile(r"(?i)pass|secret|token|key|credential|phrase|pin|code|word")
 
 # Prose shapes: "the password is hunter", "apikey to X", "key: X", "use key X".
 _SAYS_RE = re.compile(
-    r"(?i)\b((?:pass(?:word|wd|phrase)|secret|token|api[ _-]?key|access[ _-]?key|private[ _-]?key|key)"
+    r"(?i)\b((?:pass(?:word|wd|phrase|code)|secret|token|api[ _-]?key|access[ _-]?key|private[ _-]?key|key|"
+    r"(?:signing|secret|recovery|seed|unlock|master|login)[ _-]?(?:phrase|code|key|word)|pin(?:[ _-]?code)?|"
+    r"code[ _-]?word|safe[ _-]?word)"
     r"(?:[ \t]{1,5}(?:is|was|are)[ \t]{1,5}|[ \t]{0,5}[=:][ \t]{0,5})"
     r"|(?:pass(?:word|wd|phrase)|secret|token|api[ _-]?key|access[ _-]?key|private[ _-]?key)[ \t]{1,5}to[ \t]{1,5}"
     r"|\b(?:use|using|with)[ \t]{1,5}(?:the[ \t]{1,5})?(?:api[ _-]?)?key[ \t]{1,5})"
-    r"([\"']?[^\s\"',;]{3,300}[\"']?)")
+    r"(\"[^\"\n]{1,300}\"|'[^'\n]{1,300}'|[\"']?[^\s\"',;]{3,300}[\"']?)")
 _SAYS_PLAIN_OK = set("""the a an to not in on of for and or that this it its is be are was were set stored store
 missing required expired expire invalid wrong used use using case value empty blank none null unset undefined same
 different rotated rotate stale old new shared short long hardcoded read ignored loaded exposed checked committed

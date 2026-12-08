@@ -500,7 +500,7 @@ def evaluate_bash(ledger, command):
         except re.error:
             continue
         for i, sg, top in units:
-            if rx.search(sg) and not _is_the_fix(r, raw, i if top else None, command):
+            if rx.search(sg) and not _is_the_fix(r, raw, i if top else None, command) and not _runs_nothing(sg):
                 hits.append((r, sg))
                 break
     return hits
@@ -533,6 +533,20 @@ def _settings_reaching(raw, i):
             if "=" in w and w.split("=", 1)[0].isidentifier():
                 have[w.split("=", 1)[0]] = w
     return set(have.values())
+
+
+_MAKE_NO_RUN = set("--dry-run --just-print --recon --question --help --version --print-data-base -h -v -p".split())
+
+
+def _runs_nothing(seg):
+    """`make -n test`, `make test --help`: make only prints what it would do, so nothing is run."""
+    toks = scope.command_tokens(scope.normalize_segment(seg))
+    if not toks or toks[0].rsplit("/", 1)[-1] not in MAKE_HEADS:
+        return False
+    for t in toks[1:]:
+        if t in _MAKE_NO_RUN or re.match(r"^-[A-Za-z]*[nq][A-Za-z]*$", t):
+            return True
+    return False
 
 
 def _is_the_fix(rule, raw, i, command):

@@ -288,27 +288,53 @@ def scan_lines(root, new_text, forbid_cmd=None, extra_pos=None):
     return out
 
 
-def remove_exact_line(root, line_text, rel="CLAUDE.md"):
-    """Remove the first line equal to line_text (outside the managed block). Returns True if removed."""
-    path = os.path.join(root, rel)
+_LEAD_BULLET_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+_NOTE_RE = re.compile(r"\s*\((?:why|updated)\b[^()]*(?:\([^()]*\)[^()]*)*\)\s*$", re.I)
+
+
+def _line_core(text):
+    t = _LEAD_BULLET_RE.sub("", (text or "").strip())
+    t = _NOTE_RE.sub("", t).strip()
+    return " ".join(t.split()).rstrip(".").lower()
+
+
+def find_line(root, line_text, rel="CLAUDE.md"):
+    """Index of the line a person means by line_text, outside the managed block, or None. The bullet, a trailing
+    full stop and the plugin's own "(why: ...)" note don't have to be typed: "Format code with black." finds
+    "- Format code with black.". An exact match wins over a loose one."""
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(os.path.join(root, rel), "r", encoding="utf-8") as f:
             lines = f.read().split("\n")
     except OSError:
-        return False
-    want = line_text.strip()
+        return None
+    want, core = line_text.strip(), _line_core(line_text)
+    loose = None
     inblock = False
     for i, l in enumerate(lines):
         if l.strip() == expiry.BEGIN:
             inblock = True
         elif l.strip() == expiry.END:
             inblock = False
-        elif not inblock and l.strip() == want:
-            del lines[i]
-            from . import store
-            store.atomic_write(path, "\n".join(lines))
-            return True
-    return False
+        elif not inblock:
+            if l.strip() == want:
+                return i
+            if loose is None and core and _line_core(l) == core:
+                loose = i
+    return loose
+
+
+def remove_exact_line(root, line_text, rel="CLAUDE.md"):
+    """Remove the line find_line names. Returns the removed line, or None."""
+    i = find_line(root, line_text, rel)
+    if i is None:
+        return None
+    path = os.path.join(root, rel)
+    with open(path, "r", encoding="utf-8") as f:
+        lines = f.read().split("\n")
+    gone = lines.pop(i)
+    from . import store
+    store.atomic_write(path, "\n".join(lines))
+    return gone
 
 
 # ------------------------------------------------------- relative time, in-place rewrites

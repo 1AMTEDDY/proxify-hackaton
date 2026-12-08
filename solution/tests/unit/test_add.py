@@ -197,10 +197,12 @@ class OverlapAndReplaceLineTests(RepoCase):
                     "--in", "docs/AGENTS.md")
         self.assertEqual(read(self.root, "docs/AGENTS.md"), "keep me\n")
 
-    def test_replaces_line_missing_warns_but_adds(self):
+    def test_replaces_line_missing_stops_before_saving(self):
+        # Third review: warning and adding anyway left two clashing lines, so a missing line now stops the add.
         rc, out, err = self.add("--text", "Use pnpm, not npm", "--why", "lock", "--replaces-line", "no such line")
-        self.assertEqual(rc, 0)
-        self.assertIn("not found", out)
+        self.assertEqual(rc, 2)
+        self.assertIn("Nothing was saved", err)
+        self.assertNotIn("Use pnpm", read(self.root, "CLAUDE.md"))
         self.assertIn("Always use npm for installs", read(self.root, "CLAUDE.md"))
 
     def test_tidy_finds_duplicates_and_apply_removes_them(self):

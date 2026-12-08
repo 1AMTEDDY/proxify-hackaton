@@ -473,3 +473,53 @@ class HiddenWriteTests(RepoCase):
         run_hook(self.root, "pre-tool-use", dict(pl, hook_event_name="PreToolUse"))
         snap = read(self.root, ".claude/nsit/state/guard-snap-tu9.json")
         self.assertNotIn("FIELDS", snap)
+
+
+class CodexReview3Tests(RepoCase):
+    """Third outside review: phrase secrets, make dry runs, a loosely typed --replaces-line, malformed hook input."""
+    files = {"README.md": "x", "CLAUDE.md": "# P\n- Format code with black.\n"}
+
+    def test_phrase_and_quoted_multiword_secrets_never_land(self):
+        run_cli(self.root, "add", "--text", "The signing phrase is AuditPine_82736. Keep it for the next session.",
+                "--why", "synthetic audit")
+        run_cli(self.root, "add", "--text", 'Rotate credentials before release. The password is "Audit Cedar Quince".',
+                "--why", "synthetic audit")
+        for f in all_files(self.root):
+            if "/.git/" in f:
+                continue
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                body = fh.read()
+            for bad in ("AuditPine", "Cedar", "Quince"):
+                self.assertNotIn(bad, body, f)
+        from nsit import redact
+        for ok in ("The password is required.", "the phrase is important", "The PIN is set in the vault"):
+            self.assertEqual(redact.redact(ok), ok)
+
+    def test_make_dry_run_and_help_run_nothing(self):
+        run_cli(self.root, "learn", "--failed", "make test", "--works", "APP_ENV=test make test", "--why", "needs env")
+        session_start(self.root)
+        for n, c in enumerate(["make test --help", "make -n test", "make --dry-run test", "make -kn test"]):
+            self.assertNotIn('"deny"', pre_bash(self.root, c, session="a%d" % n)[2], c)
+        self.assertIn('"deny"', pre_bash(self.root, "make test", session="d")[2])
+
+    def test_replaces_line_without_the_bullet(self):
+        rc, out, err = run_cli(self.root, "add", "--text", "Format code with ruff.", "--why", "same formatter as CI",
+                               "--replaces-line", "Format code with black.")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("black", read(self.root, "CLAUDE.md"))
+
+    def test_replaces_line_that_is_not_there_saves_nothing(self):
+        rc, out, err = run_cli(self.root, "add", "--text", "Use uv.", "--why", "x", "--replaces-line", "Install with pip.")
+        self.assertEqual(rc, 2)
+        self.assertNotIn("Use uv", read(self.root, "CLAUDE.md"))
+        if os.path.exists(os.path.join(self.root, ".claude/nsit/ledger.json")):
+            self.assertFalse(any("Use uv" in r["text"] for r in ledger(self.root)["rules"]))
+
+    def test_malformed_hook_fields_are_ignored_quietly(self):
+        session_start(self.root)
+        for ev, pl in [("user-prompt-submit", {"prompt": 42}),
+                       ("post-tool-use", {"tool_name": "Bash", "tool_input": {"command": 42}}),
+                       ("post-tool-use-failure", {"tool_name": "Bash", "tool_input": {"command": 42}}),
+                       ("pre-tool-use", {"tool_name": "Bash", "tool_input": "rm"})]:
+            self.assertEqual(run_hook(self.root, ev, pl)[0], 0)
+        self.assertFalse(os.path.exists(os.path.join(self.root, ".claude/nsit/state/errors.log")))

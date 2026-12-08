@@ -25,7 +25,8 @@ class GarbageInputTests(RepoCase):
                 if ev not in ("session-start", "SessionStart"):
                     self.assertEqual(out.strip(), "", (ev, raw[:10]))
 
-    def test_wrong_shapes_exit_zero_and_log_error(self):
+    def test_wrong_shapes_exit_zero_quietly(self):
+        # Third review: wrong field types are dropped on the way in, so no traceback is written at all.
         self.add_ok("--text", "Some rule", "--why", "w")
         bad = [("user-prompt-submit", {"prompt": 12345}), ("pre-tool-use", {"tool_name": "Bash", "tool_input": "oops"}),
                ("post-tool-use", {"tool_name": "Bash", "tool_input": ["x"]}),
@@ -36,8 +37,7 @@ class GarbageInputTests(RepoCase):
             self.assertEqual(rc, 0, ev)
             self.assertEqual(err.strip(), "", ev)
         log = os.path.join(self.root, ".claude/nsit/state/errors.log")
-        self.assertTrue(os.path.exists(log))
-        self.assertIn("Traceback", read(self.root, ".claude/nsit/state/errors.log"))
+        self.assertFalse(os.path.exists(log), read(self.root, ".claude/nsit/state/errors.log") if os.path.exists(log) else "")
 
     def test_corrupt_ledger_does_not_crash_hooks(self):
         write(self.root, ".claude/nsit/ledger.json", "{ this is not json")

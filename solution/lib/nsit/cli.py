@@ -230,6 +230,11 @@ def path_guard(root, text, quote=""):
 
 
 def cmd_add(args, root):
+    if getattr(args, "replaces_line", None) and \
+            dedupe.find_line(root, args.replaces_line, args.in_file or "CLAUDE.md") is None:
+        raise CliError("--replaces-line: no line like \"%s\" in %s (outside the managed block). Nothing was saved. "
+                       "Copy the line as it is in the file, or leave out --replaces-line."
+                       % (args.replaces_line.strip()[:120], args.in_file or "CLAUDE.md"), 2)
     text = (args.text or "").strip()
     why = (args.why or "").strip()
     if not text:
@@ -299,8 +304,9 @@ def cmd_add(args, root):
         if args.replaces_line:
             target = args.in_file or "CLAUDE.md"
             line = args.replaces_line.strip()
-            if dedupe.remove_exact_line(root, line, target):
-                removed = line
+            gone = dedupe.remove_exact_line(root, line, target)
+            if gone is not None:
+                removed = line = gone.strip()
                 store.add_history(rule, "replaced-line", "removed from %s: %s" % (target, redact.redact(line, root)))
                 hits = [h for h in hits if not (h["file"] == target and h["text"] == line)]
             else:
