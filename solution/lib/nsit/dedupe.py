@@ -206,6 +206,8 @@ def find_overlaps(ledger, new):
                 js = jaccard(nsub, subject_tokens(r.get("text", "")))
                 if pa and pb and pa != pb and js >= 0.34:
                     reason = "same subject, opposite polarity"
+        if reason == "same subject, opposite polarity" and r.get("draft"):
+            reason = None  # a refined draft is not a reversal; say so below
         if not reason and r.get("draft"):
             q = (r.get("source") or {}).get("quote", "")
             if jaccard(ntok, tokset(q)) >= 0.4 or jaccard(ntok, tokset(r.get("text", ""))) >= 0.34:
@@ -236,6 +238,13 @@ def _is_content_line(t):
     return len(tokens(t)) >= 2
 
 
+# Words too common to mean two lines are about the same thing ("Format code with black" is not about
+# "do not switch it to the new backoff code").
+_GENERIC = set("""code file files change changes changed new old logic thing things work works way ways
+switch switched move moved update updated edit edits add added remove removed fix fixes make made
+project repo app apps feature features version versions time times now later""".split())
+
+
 def scan_lines(root, new_text, forbid_cmd=None, extra_pos=None):
     """Lines in CLAUDE.md / .claude/rules (outside nsit blocks) that duplicate or contradict `new_text`.
 
@@ -261,12 +270,12 @@ def scan_lines(root, new_text, forbid_cmd=None, extra_pos=None):
             reason = None
             if j >= 0.5:
                 reason = "duplicate" if polarity(line) == npol or not npol else "contradicts"
-            elif neg & (ltok - lneg) and len(ltok) >= 2:
-                reason = "contradicts (still tells Claude to use `%s`)" % sorted(neg & (ltok - lneg))[0]
+            elif (neg & (ltok - lneg)) - _GENERIC and len(ltok) >= 2:
+                reason = "contradicts (still tells Claude to use `%s`)" % sorted((neg & (ltok - lneg)) - _GENERIC)[0]
             elif forbidden_words & (ltok - lneg) and polarity(line) >= 0:
                 reason = "contradicts (mentions `%s`, which the new rule forbids)" % sorted(forbidden_words & ltok)[0]
-            elif pos & lneg:
-                reason = "contradicts (forbids `%s`, which the new rule wants)" % sorted(pos & lneg)[0]
+            elif (pos & lneg) - _GENERIC:
+                reason = "contradicts (forbids `%s`, which the new rule wants)" % sorted((pos & lneg) - _GENERIC)[0]
             else:
                 js = jaccard(subject_tokens(new_text), subject_tokens(line))
                 pl = polarity(line)

@@ -187,3 +187,30 @@ class ExplainTests(RepoCase):
         rc, out, err = run_cli(self.root, "explain", "README.md")
         self.assertIn("Path: README.md", out)
         self.assertEqual(read(self.root, ".claude/nsit/ledger.json"), before)
+
+
+class LaptopScene1Tests(RepoCase):
+    """Seen on the person's laptop: refining Priya's draft flagged an unrelated CLAUDE.md line."""
+    files = {"README.md": "x", "app/payments/retry.py": "x\n",
+             "CLAUDE.md": "# P\n- Format code with black.\n- Never use requests; use httpx.\n"}
+
+    def test_refined_draft_has_no_false_conflict_and_says_refined(self):
+        session_start(self.root)
+        prompt(self.root, "Priya from the platform team asked us to keep app/payments/retry.py on the old "
+                                 "fixed retry logic until v2.0 is released. The new backoff code double-charges "
+                                 "cards in some edge cases. No changes now")
+        draft = [r for r in ledger(self.root)["rules"] if "Priya" in r["text"]][0]
+        rc, out, err = run_cli(self.root, "add", "--replaces", draft["id"], "--text",
+                               "Keep app/payments/retry.py on the old fixed retry logic; do not change it or switch "
+                               "it to the new backoff code until v2.0 is released.", "--why", "double-charges cards",
+                               "--paths", "app/payments/retry.py")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("black", out)
+        self.assertIn("refined", out)
+        self.assertNotIn("opposite polarity", out)
+
+    def test_real_contradiction_still_reported(self):
+        rc, out, err = run_cli(self.root, "add", "--text", "Never use httpx here.", "--why", "pinned client",
+                               "--no-rewrite")
+        self.assertIn("httpx", out)
+        self.assertIn("CHECK", out)
