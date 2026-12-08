@@ -5,7 +5,7 @@ import os
 import re
 import sys
 
-from . import dedupe, lessons, expiry, guards, pending, redact, render, scope, store
+from . import dedupe, lessons, expiry, guards, pending, redact, render, scope, store, protect
 
 RULE_TYPES = ("decision", "lesson", "guard", "preference")
 
@@ -109,6 +109,26 @@ def _supersede(old, new, reason):
 def insert_rule(root, ledger, rule, allow_supersede=True, replaces=None, out=print):
     """Common tail for add/learn: dedupe, supersede, save, render. Returns report lines."""
     report = []
+    for k in ("text", "why"):
+        if rule.get(k):
+            rule[k] = store.safe_line(rule[k], 400)
+    if rule.get("who"):
+        rule["who"] = store.safe_name(rule["who"]) or "the user"
+    sc = rule.get("scope") or {}
+    for k in ("paths", "tasks", "commands"):
+        if sc.get(k):
+            sc[k] = [x for x in sc[k] if x and not re.search(r"[\x00-\x1f]", x)]
+    src = rule.get("source") or {}
+    if src.get("quote"):
+        src["quote"] = store.safe_line(src["quote"], 400)
+    if protect.inside_claude():
+        for rid in replaces or []:
+            old = store.get_rule(ledger, rid)
+            if old and old.get("status") == "active" and (old.get("enforce") or {}).get("mode") == "block" \
+                    and not rule.get("enforce") and not protect.person_asked(root, old):
+                raise CliError("--replaces %s would drop an enforced rule's block, and the person's last message did "
+                               "not ask for that. Keep the block (it carries over when the new rule says the same "
+                               "thing), or ask them first." % rid, 3)
     overlaps = dedupe.find_overlaps(ledger, rule) if allow_supersede else []
     superseded = set()
     for old, reason, covered in overlaps:
@@ -198,6 +218,10 @@ def path_guard(root, text, quote=""):
     """'Do not hand-edit app/generated' -> a block-mode forbid_path guard, so Claude need not remember --forbid-path."""
     glob = guards.path_prohibition(text, root) or guards.path_prohibition(quote, root)
     if not glob:
+        glob = guards.path_freeze(text, root) or guards.path_freeze(quote, root)
+        if glob:
+            return {"forbid_command": "", "forbid_path": glob, "mode": "block",
+                    "message": "Hands off `%s` for now: %s" % (glob, text)}
         return None
     alt = guards._alternative_in(text, "")
     msg = ("Do not edit `%s` by hand. Use `%s` instead." % (glob, alt)) if alt else \
@@ -522,6 +546,10 @@ def cmd_retire(args, root):
     with store.Lock(root):
         ledger = store.load(root)
         r = _need_rule(ledger, args.id)
+        if r.get("enforce") and r.get("status") == "active" and protect.inside_claude() \
+                and not protect.person_asked(root, r):
+            raise CliError("nsit retire: %s is an enforced rule, and the person's last message did not ask to lift "
+                           "it. Ask them first; once they say so, run this again." % r["id"], 3)
         r["status"] = "retired"
         r["status_reason"] = redact.redact(args.reason, root)
         store.add_history(r, "retired", r["status_reason"])

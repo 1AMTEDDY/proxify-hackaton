@@ -176,7 +176,7 @@ def blame_line(root, rel, no):
     author, when = None, None
     for l in out.splitlines()[1:12]:
         if l.startswith("author "):
-            author = l[7:].strip()
+            author = store.safe_name(l[7:]) or None
         elif l.startswith("author-time "):
             try:
                 when = datetime.datetime.fromtimestamp(int(l[12:].strip()), datetime.timezone.utc).strftime(
@@ -226,25 +226,60 @@ def path_prohibition(text, root=None):
     for m in _PATH_PROHIBITION_RE.finditer(text or ""):
         if _PATH_SOFTENERS.search(m.group(0)):
             continue
-        for tok in m.group(1).split():
-            raw = tok.strip()
-            ticked = raw.startswith("`")
-            t = raw.strip("`\"'()[],.;:")
-            if not t or t.startswith(("http:", "https:", "-")):
-                continue
-            has_ext = bool(re.search(r"\.\w{1,5}$|^\.", t))
-            if "/" not in t and not (has_ext and (ticked or (root and os.path.exists(os.path.join(root, t))))):
-                continue
-            if re.match(r"^(?:and|or|e\.g|i\.e)", t, re.I) or t in ("/", "./"):
-                continue
-            if t.startswith("./"):
-                t = t[2:]
-            last = t.rstrip("/").rsplit("/", 1)[-1]
-            if "*" in t:
-                return t
-            if t.endswith("/") or "." not in last or (root and os.path.isdir(os.path.join(root, t))):
-                return t.rstrip("/") + "/**"
+        g = _glob_from_tokens(m.group(1).split(), root)
+        if g:
+            return g
+    return None
+
+
+_FREEZE_PATH = r"(`[^`\n]+`|[\w.\-/*~]+)"
+_FREEZE_RES = [
+    re.compile(r"(?i)\b(?:keep|leave)\s+" + _FREEZE_PATH + r"\s+(?:on\s+(?:the\s+)?(?:old|current|existing|"
+               r"previous|fixed|v?\d)|as\s+(?:is|it is|it was|they are)|at\s+(?:v?\d|the current|its current)|unchanged|"
+               r"untouched|alone|frozen|pinned|the way it is|exactly as|how it is)\b"),
+    re.compile(r"(?i)\bfreeze\s+" + _FREEZE_PATH),
+    re.compile(r"(?i)\bhands off\s+" + _FREEZE_PATH),
+    re.compile(r"(?i)" + _FREEZE_PATH + r"\s+(?:is|stays|must stay|should stay|has to stay|remains)\s+(?:frozen|"
+               r"untouched|unchanged|as it is|as is|off limits|off-limits)\b"),
+    re.compile(r"(?i)\b(?:don'?t|do not|never|no one should|nobody should|must not)\s+(?:touch|change|modify|rewrite|"
+               r"refactor|alter)\s+(?:anything in\s+|anything under\s+|the\s+)?" + _FREEZE_PATH),
+]
+
+
+def path_freeze(text, root=None):
+    """'Keep app/payments/retry.py on the old logic... No changes now.' -> 'app/payments/retry.py'. A freeze is a
+    hands-off rule too, so it gets the same block as 'never edit'. None when no path is frozen."""
+    for sent in re.split(r"(?<=[.!?])\s+(?=[A-Z])|\n", text or ""):
+        if _PATH_SOFTENERS.search(sent):
+            continue
+        for rx in _FREEZE_RES:
+            for m in rx.finditer(sent):
+                g = _glob_from_tokens([m.group(1)], root)
+                if g:
+                    return g
+    return None
+
+
+def _glob_from_tokens(tokens, root):
+    for tok in tokens:
+        raw = tok.strip()
+        ticked = raw.startswith("`")
+        t = raw.strip("`\"'()[],.;:")
+        if not t or t.startswith(("http:", "https:", "-")):
+            continue
+        has_ext = bool(re.search(r"\.\w{1,5}$|^\.", t))
+        if "/" not in t and not (has_ext and (ticked or (root and os.path.exists(os.path.join(root, t))))):
+            continue
+        if re.match(r"^(?:and|or|e\.g|i\.e)", t, re.I) or t in ("/", "./"):
+            continue
+        if t.startswith("./"):
+            t = t[2:]
+        last = t.rstrip("/").rsplit("/", 1)[-1]
+        if "*" in t:
             return t
+        if t.endswith("/") or "." not in last or (root and os.path.isdir(os.path.join(root, t))):
+            return t.rstrip("/") + "/**"
+        return t
     return None
 
 
@@ -432,6 +467,12 @@ def evaluate_bash(ledger, command):
             continue
         for k, sg in enumerate(scope.command_segments(rs)):
             units.append((i, sg, k == 0))
+        # `echo make test | sh`: text piped into a shell runs as a command
+        if i > 0 and re.match(r"^\s*(?:\S*/)?(?:bash|sh|zsh|dash|ksh)(?:\s+-s)?\s*$", rs):
+            m = re.match(r"^\s*(?:echo|printf)\s+(.+?)\s*$", raw[i - 1], re.S)
+            if m:
+                for sg in scope.command_segments(scope._unquote(m.group(1)) if m.group(1)[:1] in "'\"" else m.group(1)):
+                    units.append((i, sg, False))
     hits = []
     for r in ledger["rules"]:
         if r.get("status") != "active":
@@ -455,7 +496,7 @@ def _settings_reaching(raw, i):
     from . import lessons
     have = {}
     for seg in raw[:i]:
-        seg = lessons.strip_redirects(seg).strip()
+        seg = lessons.strip_redirects(seg).strip().lstrip("({ \t")
         m = re.match(r"^export\s+(.*)$", seg)
         if m:
             for w in m.group(1).split():
@@ -466,7 +507,7 @@ def _settings_reaching(raw, i):
         if m:
             for name in m.group(1).split():
                 have.pop(name, None)
-    for w in lessons.assignments(lessons.strip_redirects(raw[i])):
+    for w in lessons.assignments(lessons.strip_redirects(raw[i]).lstrip("({ \t")):
         have[w.split("=", 1)[0]] = w
     return set(have.values())
 
@@ -481,6 +522,63 @@ def _is_the_fix(rule, raw, i, command):
     if want:
         return i is not None and want <= _settings_reaching(raw, i)
     return " ".join(works.split()) in " ".join(command.split())
+
+
+_REDIRECT_RE = re.compile(r"(?:^|[^<>&\d])(?:\d|&)?>>?\|?\s*(?!&)([^\s;&|<>]+)")
+_INPLACE = {"sed": ("-i", "--in-place"), "perl": ("-i", "-pi", "-pie", "-ni"), "gsed": ("-i", "--in-place")}
+_DEST_LAST = ("cp", "mv", "install", "rsync", "ln")
+
+
+def bash_write_targets(command):
+    """Files a shell command writes to: `> f`, `>> f`, `tee f`, `sed -i ... f`, `perl -pi ... f`,
+    `cp/mv/install ... dest`, `dd of=f`, `truncate ... f`. Looks inside `bash -c` and `$(...)` too.
+    Paths are returned as written (strip quotes, no resolution)."""
+    out = []
+    for raw in scope.split_segments(command or ""):
+        segs = [raw] + scope.command_segments(raw)[1:]
+        for seg in segs:
+            for m in _REDIRECT_RE.finditer(seg):
+                t = m.group(1).strip("\"'")
+                if t and t != "/dev/null" and not t.startswith("/dev/"):
+                    out.append(t)
+            toks = scope.command_tokens(scope.normalize_segment(re.sub(r"\d?>>?\s*\S+", " ", seg)))
+            if not toks:
+                continue
+            head = toks[0].rsplit("/", 1)[-1]
+            args = [t for t in toks[1:]]
+            files = [t for t in args if not t.startswith("-")]
+            if head == "tee":
+                out.extend(files)
+            elif head in _INPLACE and any(a == f or (a.startswith(f) and f == "-i") or
+                                          (a.startswith("-") and not a.startswith("--") and "i" in a[1:] and head == "perl")
+                                          for a in args for f in _INPLACE[head]):
+                # the first non-flag argument is the script / expression; the rest are files
+                body = files[1:] if not any(a in ("-e", "--expression") for a in args) else files
+                out.extend(body)
+            elif head in _DEST_LAST and len(files) >= 2:
+                out.append(files[-1])
+            elif head == "dd":
+                out.extend(a[3:] for a in args if a.startswith("of="))
+            elif head == "truncate":
+                out.extend(files)
+    seen, res = set(), []
+    for t in out:
+        t = t.strip("\"'")
+        if t and t not in seen:
+            seen.add(t)
+            res.append(t)
+    return res
+
+
+def evaluate_bash_writes(ledger, root, command):
+    """Path guards also cover files a shell command writes, so `sed -i` cannot get round a block on Edit."""
+    hits = []
+    for t in bash_write_targets(command):
+        probe = t + "_" if t.endswith("/") else t  # a folder as the destination: anything written lands inside it
+        for r, rel in evaluate_path(ledger, root, probe):
+            if not any(r is h for h, _ in hits):
+                hits.append((r, scope.rel_path(root, t) if t.endswith("/") else rel))
+    return hits
 
 
 def evaluate_path(ledger, root, file_path):

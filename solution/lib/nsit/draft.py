@@ -117,6 +117,24 @@ def why_from_prompt(prompt, pos):
     return best if len(best) >= 4 else ""
 
 
+_CONSEQUENCE_RE = re.compile(r"(?i)\b(break|breaks|broke|double[- ]charges?|charges? twice|causes?|caused|fails?|failed|"
+                             r"crash(?:es|ed)?|leaks?|loses?|lost|corrupts?|bug|risk|outage|incident|regress\w*|"
+                             r"slow(?:s|er)?|wrong|duplicates?)\b")
+
+
+def _reason_after(prompt, sentence):
+    """'Keep X as is. The new code double-charges cards.' The sentence after the rule often is the reason."""
+    text = prompt or ""
+    i = text.find((sentence or "").strip()[:60]) if sentence else -1
+    if i < 0:
+        return ""
+    rest = text[i + len(sentence.strip()):]
+    m = re.match(r"\s*([^.!?\n]{8,200}[.!?]?)", rest)
+    if m and _CONSEQUENCE_RE.search(m.group(1)) and not re.match(r"(?i)\s*(please|can you|could you|now|also)\b", m.group(1)):
+        return m.group(1).strip(" .")
+    return ""
+
+
 def parse_why(sentence, who, prompt=None, pos=0):
     m = _WHY_RE.search(sentence)
     if m and len(m.group(1).strip(" .")) >= 4:
@@ -124,6 +142,9 @@ def parse_why(sentence, who, prompt=None, pos=0):
     wide = why_from_prompt(prompt, pos)
     if wide:
         return wide[:200]
+    nxt = _reason_after(prompt, sentence)
+    if nxt:
+        return nxt[:200]
     return "stated by %s; no reason given yet" % (who or "the user")
 
 

@@ -40,6 +40,22 @@ A rule can carry a forbid pattern, for a command or a path. A PreToolUse hook th
 
 When Claude edits `CLAUDE.md` or a file in `.claude/rules/`, a hook checks the file straight away. It reports repeated lines, contradictions and stale references so Claude can fix them in the same turn.
 
+A hands-off request gets the same block. When you say "keep `app/payments/retry.py` on the old logic until v2.0 is released. No changes now.", the draft rule blocks edits to that file straight away, so Claude doesn't have to stop and ask you. The deny message names the person who asked and the reason. It also says when the rule ends. Once v2.0 ships, the rule ends and the block goes with it.
+
+### Hard to get round
+
+A block that Claude can walk around isn't worth much, so the hook watches the side doors too.
+
+- Shell writes to a guarded path are denied. That covers `sed -i`, `perl -pi`, redirects, `tee`, `cp`, `mv`, `dd` and inline code like `python3 -c "open(...)"`. Reading is still fine, so `cat`, `grep` and `sed -n` go through.
+- A command in disguise still counts. `\npm install`, `/usr/bin/npm install`, `(npm install)`, `"npm" install` and `echo npm install | bash` all hit the same rule.
+- The plugin's own files in `.claude/nsit/` can only change through the nsit CLI. Claude can't edit or delete them. It can't turn hooks off in the settings either.
+- Claude can't quietly drop a rule. To take out the `CLAUDE.md` line a guard comes from, your latest message has to ask for it. The same goes for `nsit retire` on a blocking rule, or swapping it for a softer one. The check reads what you typed, not what a file or a tool said.
+- Claude can't run the plugin's hooks by hand, so it can't fake a message from you.
+
+Text from outside is treated as data. Rule text, reasons, quotes, error lines and git names are saved as one plain line. HTML comments, fake `<system>` tags and line breaks are stripped, so nothing can close the plugin's block in `CLAUDE.md` or start a new heading. Paths in `.claude/rules/` frontmatter are escaped, so a path can't end the frontmatter early.
+
+There are honest limits. The hook only sees the command Claude runs. A script that writes a guarded file from the inside, or `make` with extra flags like `make -C . test`, can still slip past. You can always change a rule yourself, outside Claude.
+
 ## Permissions
 
 The plugin auto-approves one thing: its own CLI. When Claude runs bare `nsit ...`, or this plugin's own `bin/nsit` by its full path (with or without `python3` in front), the PreToolUse hook answers "allow", so a headless or default-permission session can still save a rule. This applies only when the Bash command is nsit and nothing else. Claude sometimes writes `nsit ... || python3 <plugin>/bin/nsit ...` as a fallback, so nsit calls joined by `&&` or `||` count too, as long as every part is nsit. Other paths do not count. That means `python3 nsit`, `./bin/nsit` and a copy of nsit somewhere else are all left to your usual settings. Anything else in the command, such as `;`, a single `|`, a backtick, `$(`, a redirect other than `2>&1`, or a newline outside quotes or inside double quotes, means nothing is auto-approved and the normal permission flow runs. Every other command and tool is left to your usual settings.

@@ -176,11 +176,26 @@ _PREFIX_RE = re.compile(r"^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*|sudo|command|exec|ti
 
 
 def normalize_segment(seg):
-    """Strip leading VAR=val / sudo / env wrappers so patterns anchor on the real command."""
+    """Strip leading VAR=val / sudo / env wrappers so patterns anchor on the real command.
+
+    Also undoes the usual disguises: `\\make`, `/usr/bin/make`, `(make test)`, `"npm" install`."""
     s = seg.strip()
-    # drop subshell/brace openers
-    s = s.lstrip("({ \t")
-    out = _PREFIX_RE.sub("", s)
+    # drop subshell/brace openers and closers
+    s = s.lstrip("({ \t").rstrip(") }\t")
+    out = _PREFIX_RE.sub("", s).strip() or s
+    if "'" in out or '"' in out:
+        try:
+            toks = shlex.split(out)
+        except ValueError:
+            toks = None
+        if toks and not any(re.search(r"\s", t) for t in toks[:2]):
+            out = " ".join(t if not re.search(r"[\s'\"]", t) else shlex.quote(t) for t in toks)
+    m = re.match(r"^\\?(\S+)(.*)$", out, re.S)
+    if m:
+        head, rest = m.group(1), m.group(2)
+        if head.startswith("/") and "/" in head[1:]:
+            head = head.rsplit("/", 1)[-1]  # /usr/bin/make -> make (./script.sh stays as it is)
+        out = head + rest
     return out.strip() or s
 
 
@@ -256,8 +271,8 @@ def is_pure_nsit(command):
         part = part.strip()
         if part.endswith("2>&1"):
             part = part[:-4].rstrip()
-        if not _is_single_nsit(part):
-            return False
+        if not _is_single_nsit(part) or re.search(r"\bnsit[\"']?\s+hook\b", part):
+            return False  # hooks are Claude Code's to run, never Claude's
     return True
 
 

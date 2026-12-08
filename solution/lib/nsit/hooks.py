@@ -8,7 +8,7 @@ import re
 import shlex
 import sys
 
-from . import cli, cues, dedupe, docfix, draft, expiry, guards, lessons, lint, pending, redact, render, scope, store
+from . import cli, cues, dedupe, docfix, draft, expiry, guards, lessons, lint, pending, redact, render, scope, store, protect
 
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 GIT_CHANGE_RE = re.compile(r"\bgit\s+(?:-C\s+\S+\s+)?(?:merge|pull|checkout|switch|tag|commit|rebase|fetch|reset|"
@@ -271,6 +271,8 @@ def on_prompt(root, data):
     parts, notices = [], []
     ledger_exists = have_ledger(root)
     if ledger_exists:
+        protect.remember_prompt(root, sid, prompt)
+    if ledger_exists:
         head = expiry.head_sha(root)
         if head and head != read_head(root):
             n, _, _ = refresh(root)
@@ -296,10 +298,10 @@ def on_prompt(root, data):
         seen_add(root, sid, [r["id"] for r in hits[:MAX_RULES_PER_INJECTION]])
     cue = cues.detect(prompt)
     if cue:
-        who = cue["who"] or store.git_user(root)
+        who = store.safe_name(cue["who"]) if cue["who"] else store.git_user(root)
         # Say where an unnamed speaker's name comes from, or Claude rightly refuses to attribute it.
         who_note = "" if cue["who"] else " (the person typing, from git user.name)"
-        quote = redact.redact(cue["quote"], root)
+        quote = store.safe_line(redact.redact(cue["quote"], root), 400)
         escalated = None
         if cue["kind"] == "correction":
             try:
@@ -382,6 +384,12 @@ def on_pre_tool(root, data):
         if tool == "Bash":
             hits = guards.evaluate_bash(ledger, command)
             what = "this command (`%s`)" % short(command, 80)
+            writes = guards.evaluate_bash_writes(ledger, root, command)
+            writes += [h for h in protect.path_mention_hits(ledger, root, command)
+                       if not any(h[0] is w[0] for w in writes)]
+            if writes:
+                hits += [(r, rel) for r, rel in writes if not any(r is h for h, _ in hits)]
+                what = "writing %s with a shell command (`%s`)" % (writes[0][1], short(command, 60))
         elif tool in EDIT_TOOLS:
             hits = guards.evaluate_path(ledger, root, tool_path(data))
             what = "editing %s" % scope.rel_path(root, tool_path(data))
@@ -393,6 +401,8 @@ def on_pre_tool(root, data):
                 deny = deny or guards.deny_reason(r, what)
             else:
                 warns.append(guards.warn_text(r, what))
+        if not deny:
+            deny = protect.check(ledger, root, tool, ti, command)
         if store.dumps(ledger) != before:
             store.save(root, ledger)
             render.render_all(root, ledger)

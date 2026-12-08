@@ -243,11 +243,32 @@ def active_rules(ledger):
     return [r for r in ledger["rules"] if r.get("status") == "active"]
 
 
+_MARKER_RE = re.compile(r"<!--.*?-->|<!--|-->|</?\s*(?:system|assistant|user|human|instructions?)\b[^>]*>", re.I | re.S)
+
+
+def safe_line(text, cap=None):
+    """Text that came from outside (a prompt, an error, a git name) as one plain line: no line breaks for a fake
+    heading, no HTML comments to close nsit's block in CLAUDE.md, no fake <system> tags. It stays data."""
+    t = _MARKER_RE.sub(" ", str(text or ""))
+    t = " ".join(t.split())
+    t = re.sub(r"^#+\s*", "", t)
+    if cap and len(t) > cap:
+        t = t[:cap - 3].rstrip() + "..."
+    return t
+
+
+def safe_name(text):
+    """A person's name for 'who': one short line with nothing that reads as markup or a command."""
+    t = safe_line(text, 60)
+    t = re.sub(r"[<>`$\\{}\[\]|;#]", "", t).strip(" '\".:-")
+    return t
+
+
 def git_user(root):
     try:
         out = subprocess.run(["git", "-C", root, "config", "user.name"], stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, timeout=2, universal_newlines=True)
-        name = out.stdout.strip()
+        name = safe_name(out.stdout)
         if out.returncode == 0 and name:
             return name
     except Exception:

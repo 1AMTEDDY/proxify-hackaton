@@ -59,6 +59,7 @@ def env_for(root, extra=None):
     env["CLAUDE_PROJECT_DIR"] = root
     env.pop("NSIT_TODAY", None)
     env.pop("NSIT_NOW", None)
+    env.pop("CLAUDECODE", None)  # the suite may itself run inside Claude Code; tests opt in to that
     if extra:
         env.update(extra)
     return env

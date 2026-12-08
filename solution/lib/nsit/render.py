@@ -130,8 +130,11 @@ def render_claude_md(root, ledger):
     return True
 
 
-def _yaml_quote(s):
-    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+def _yaml_quote(p):
+    """A double-quoted YAML scalar on one line. json.dumps escapes quotes, backslashes and control characters,
+    so a path can never end the frontmatter early."""
+    import json
+    return json.dumps(" ".join(str(p).split()), ensure_ascii=True)
 
 
 def rule_filename(r):
