@@ -214,3 +214,23 @@ class LaptopScene1Tests(RepoCase):
                                "--no-rewrite")
         self.assertIn("httpx", out)
         self.assertIn("CHECK", out)
+
+
+class LaptopScene3Tests(RepoCase):
+    """Seen on the person's laptop: a pipe-hidden failure answered PostToolUse with the wrong event name."""
+    files = {"README.md": "x", "CLAUDE.md": "# P\n"}
+
+    def test_piped_failure_reply_names_post_tool_use(self):
+        rc, parsed, out, err = run_hook(self.root, "PostToolUse", {
+            "session_id": "p1", "tool_name": "Bash",
+            "tool_input": {"command": "python3 -m unittest discover -s tests 2>&1 | tail -10"},
+            "tool_response": {"stdout": "RuntimeError: APP_ENV is not set\nFAILED (errors=1)", "stderr": "",
+                              "exit_code": 0}})
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(parsed["hookSpecificOutput"]["hookEventName"], "PostToolUse")
+
+    def test_python_m_lesson_is_scoped_to_the_module(self):
+        rc, out, err = run_cli(self.root, "learn", "--failed", "python3 -m unittest discover -s tests",
+                               "--works", "APP_ENV=test python3 -m unittest discover -s tests", "--why", "needs env")
+        r = [x for x in ledger(self.root)["rules"] if x["type"] == "lesson"][0]
+        self.assertEqual(r["scope"]["commands"], ["^python3\\s+\\-m\\s+unittest\\b"])

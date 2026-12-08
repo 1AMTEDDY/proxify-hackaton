@@ -355,7 +355,10 @@ def save_lesson(root, failed, works, why, who=None, quote="", paths=None, tasks=
         block = warn = False
     toks = failed_r.split()
     head = re.escape(toks[0]) if toks else ""
-    if len(toks) > 1 and re.match(r"^[a-z][a-z0-9_\-]*$", toks[1]):
+    if len(toks) > 2 and re.match(r"^-[A-Za-z]$", toks[1]) and re.match(r"^[A-Za-z][\w.\-]*$", toks[2]):
+        # `python3 -m unittest ...`, `node -e`, `bash -c`: the flag and its word say what really runs
+        regex = "^%s\\s+%s\\s+%s\\b" % (head, re.escape(toks[1]), re.escape(toks[2]))
+    elif len(toks) > 1 and re.match(r"^[a-z][a-z0-9_\-]*$", toks[1]):
         regex = "^%s\\s+%s\\b" % (head, re.escape(toks[1]))
     else:
         regex = "^%s\\b" % head

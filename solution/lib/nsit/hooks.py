@@ -507,7 +507,8 @@ def on_edit_tool(root, data):
     return out_context("PostToolUse", clip(text, 900))
 
 
-def on_post_failure(root, data):
+def on_post_failure(root, data, event="PostToolUseFailure"):
+    """`event` is the hook that called us: Claude Code rejects output that names a different event."""
     ti = data.get("tool_input") or {}
     command = ti.get("command") or ""
     if (data.get("tool_name") != "Bash") or not command or scope.is_nsit_cli(command) or data.get("is_interrupt"):
@@ -535,7 +536,7 @@ def on_post_failure(root, data):
     text = ("That command failed%s: `%s`. Once you find what actually works here, record it so the next session "
             "doesn't repeat this: nsit learn --failed %s --works '<working command>' --why '<why it failed here>'" %
             (" (exit %d)" % code if code is not None else "", short(red_cmd, 100), q(short(red_cmd, 200))))
-    return out_context("PostToolUseFailure", text)
+    return out_context(event, text)
 
 
 _FILTER_PIPE_RE = re.compile(r"\|\s*(?:tail|head|grep|egrep|less|more|cat|tee|sort)\b")
@@ -581,9 +582,9 @@ def on_post_tool(root, data):
     if isinstance(resp, dict):
         code = resp.get("exit_code", resp.get("exitCode", resp.get("returncode")))
         if isinstance(code, int) and code != 0:
-            return on_post_failure(root, dict(data, error="Exit code %d\n%s" % (code, _bash_text(resp))))
+            return on_post_failure(root, dict(data, error="Exit code %d\n%s" % (code, _bash_text(resp))), "PostToolUse")
     if not scope.is_nsit_cli(command) and piped_failure(command, _bash_text(resp)):
-        return on_post_failure(root, dict(data, error="Exit code 1\n%s" % _bash_text(resp)))
+        return on_post_failure(root, dict(data, error="Exit code 1\n%s" % _bash_text(resp)), "PostToolUse")
     if scope.is_nsit_cli(command):
         return None
     now_n = bump_calls(root, sid)
@@ -715,6 +716,10 @@ HANDLERS = {
 }
 
 
+CANONICAL = {"sessionstart": "SessionStart", "userpromptsubmit": "UserPromptSubmit", "pretooluse": "PreToolUse",
+             "posttooluse": "PostToolUse", "posttoolusefailure": "PostToolUseFailure", "stop": "Stop"}
+
+
 def normalize_event(name):
     return re.sub(r"[^a-z]", "", (name or "").lower())
 
@@ -730,9 +735,13 @@ def run(event_arg):
         if not isinstance(data, dict):
             data = {}
         root = store.resolve_root(data.get("cwd") if isinstance(data.get("cwd"), str) else None)
-        handler = HANDLERS.get(normalize_event(event_arg) or normalize_event(data.get("hook_event_name")))
+        key = normalize_event(event_arg) or normalize_event(data.get("hook_event_name"))
+        handler = HANDLERS.get(key)
         if handler:
             out = handler(root, data)
+            hso = out.get("hookSpecificOutput") if isinstance(out, dict) else None
+            if isinstance(hso, dict) and key in CANONICAL:
+                hso["hookEventName"] = CANONICAL[key]  # Claude Code rejects a reply naming another event
             if out:
                 sys.stdout.write(json.dumps(out))
                 sys.stdout.flush()

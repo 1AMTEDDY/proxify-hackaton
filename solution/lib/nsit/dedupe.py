@@ -206,7 +206,9 @@ def find_overlaps(ledger, new):
                 js = jaccard(nsub, subject_tokens(r.get("text", "")))
                 if pa and pb and pa != pb and js >= 0.34:
                     reason = "same subject, opposite polarity"
-        if reason == "same subject, opposite polarity" and r.get("draft"):
+        if r.get("draft") and reason in ("same subject, opposite polarity", "same forbidden command pattern",
+                                         "same forbidden path") or (r.get("draft") and reason and
+                                                                    reason.startswith("similar wording")):
             reason = None  # a refined draft is not a reversal; say so below
         if not reason and r.get("draft"):
             q = (r.get("source") or {}).get("quote", "")
