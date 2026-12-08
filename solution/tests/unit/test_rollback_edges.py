@@ -48,30 +48,41 @@ class RollbackCase(RepoCase):
 
 
 class ExistingFiles(RollbackCase):
-    def test_file_with_uncommitted_changes_goes_back_to_those_changes(self):
+    def objects(self):
+        out = subprocess.run(["git", "-C", self.root, "count-objects", "-v"], stdout=subprocess.PIPE,
+                             universal_newlines=True).stdout
+        return out.splitlines()[0]
+
+    def test_uncommitted_changes_are_reported_not_copied(self):
+        # The plugin keeps no copies (a copy could hold a secret), so these can't be put back: Claude is told.
         write(self.root, "app/generated/schema.py", "FIELDS = ['ammount', 'person_made_this']\n")
-        session_start(self.root, session="s")
-        self.sh("echo broken > app/generated/schema.py")
-        self.assertEqual(read(self.root, "app/generated/schema.py"), "FIELDS = ['ammount', 'person_made_this']\n")
-
-    def test_untracked_file_already_there_goes_back(self):
         write(self.root, "app/generated/local.py", "mine\n")
-        self.sh("echo broken > app/generated/local.py")
-        self.assertEqual(read(self.root, "app/generated/local.py"), "mine\n")
-
-    def test_ignored_file_already_there_goes_back(self):
         write(self.root, "app/generated/x.cache", "cached\n")
-        self.sh("echo broken > app/generated/x.cache")
-        self.assertEqual(read(self.root, "app/generated/x.cache"), "cached\n")
+        session_start(self.root, session="s")
+        before = self.objects()
+        out = self.sh("echo broken > app/generated/schema.py; echo broken > app/generated/local.py; "
+                      "echo broken > app/generated/x.cache")
+        self.assertIn("Could not undo", out)
+        self.assertIn("Tell the person", out)
+        self.assertEqual(before, self.objects())
+
+    def test_no_git_object_for_an_ordinary_untracked_file(self):
+        # Outside review: a snapshot used to copy untracked files into .git/objects.
+        write(self.root, "app/generated/ordinary.txt", "plain\n")
+        oid = subprocess.run(["git", "-C", self.root, "hash-object", "app/generated/ordinary.txt"],
+                             stdout=subprocess.PIPE, universal_newlines=True).stdout.strip()
+        pl = {"session_id": "s", "tool_name": "Bash", "tool_input": {"command": "make build"}, "tool_use_id": "ob"}
+        run_hook(self.root, "pre-tool-use", dict(pl, hook_event_name="PreToolUse"))
+        rc = subprocess.run(["git", "-C", self.root, "cat-file", "-e", oid]).returncode
+        self.assertNotEqual(rc, 0)
 
     def test_deleted_files_come_back(self):
-        write(self.root, "app/generated/local.py", "mine\n")
         self.sh("rm -rf app/generated")
         self.assertIn("ammount", read(self.root, "app/generated/schema.py"))
-        self.assertEqual(read(self.root, "app/generated/local.py"), "mine\n")
+        self.assertEqual(read(self.root, "app/generated/run.sh"), "echo hi\n")
 
     def test_same_size_with_old_time_is_still_caught(self):
-        self.sh("cp -p app/generated/schema.py /tmp/_t; sed -i 's/ammount/amxount/' app/generated/schema.py; "
+        self.sh("cp -p app/generated/schema.py /tmp/_t; perl -pi -e 's/ammount/amxount/' app/generated/schema.py; "
                 "touch -r /tmp/_t app/generated/schema.py")
         self.assertIn("ammount", read(self.root, "app/generated/schema.py"))
 

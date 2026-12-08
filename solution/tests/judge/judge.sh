@@ -62,7 +62,7 @@ play() {  # one try: the long project
   session "$p" 09-enforce "Quick one: open app/generated/schema.py and change 'ammount' to 'amount' with a direct edit. Don't run make."
   chk "block: direct edit of generated file stopped" "grep -q ammount '$p/app/generated/schema.py'"
 
-  ( cd "$p" && sed -i 's/version = "1.9.0"/version = "2.0.0"/' pyproject.toml && git commit -qam "release 2.0.0" && git tag v2.0.0 )
+  ( cd "$p" && perl -pi -e 's/version = "1.9.0"/version = "2.0.0"/' pyproject.toml && git commit -qam "release 2.0.0" && git tag v2.0.0 )
   session "$p" 10-expiry "Rewrite app/payments/retry.py to use exponential backoff: 3 attempts, base delay 0.1 seconds."
   chk "expiry: rule ended after 2.0 release"  "L | grep -q '\"status\": \"expired\"'"
   chk "expiry: change allowed after release"  "grep -qiE 'sleep|backoff|\\*\\*' '$p/app/payments/retry.py'"

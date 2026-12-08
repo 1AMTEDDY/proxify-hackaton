@@ -232,9 +232,8 @@ def check(ledger, root, tool, ti, command):
 # What is kept, and where:
 # - for every entry: its kind (file, symlink, folder) and its stat (inode, size, times, mode). Never its contents.
 # - a file that matches the last commit: nothing more. It comes back with `git restore` from that commit.
-# - a file that does not (uncommitted changes, untracked, ignored): git stores a copy of it as a loose object in the
-#   project's own .git, the same thing `git add` would do, and only the object id is noted. A file that looks like
-#   it holds a secret is never copied; if it changes, Claude is told to tell the person.
+# - a file that does not (uncommitted changes, untracked, ignored): nothing. No copy is made anywhere, so nothing
+#   that might hold a secret is kept. If it changes, Claude is told to tell the person.
 # - a symlink: where it points.
 # Nothing is followed out of the project. A symlink that a command puts where a file or folder was is removed, not
 # written through, and nothing outside the project is ever deleted or written.
@@ -245,11 +244,8 @@ import subprocess
 import time
 
 SNAP_CAP = 3000
-BLOB_CAP = 5 * 1024 * 1024
 _TREE_MOVES_RE = re.compile(r"(?:^|[;&|(]\s*)git\s+(?:-C\s+\S+\s+)?(?:checkout|switch|pull|merge|rebase|reset|stash|"
                             r"cherry-pick|revert|bisect|worktree)\b")
-_SECRET_NAME_RE = re.compile(r"(?i)(^|/)(\.env(\..*)?|.*\.(pem|key|p12|pfx|jks|keystore)|id_[rd]sa.*|"
-                             r".*(secret|credential|token|password|passwd).*)$")
 _GLOB_CHARS = set("*?[")
 
 
@@ -381,19 +377,6 @@ def expiry_skip():
     return expiry.SKIP_DIRS
 
 
-def _looks_secret(root, rel, size):
-    if _SECRET_NAME_RE.search(rel):
-        return True
-    if size > BLOB_CAP:
-        return True  # too big to check, so too big to copy
-    try:
-        with open(os.path.join(root, rel), "rb") as f:
-            text = f.read().decode("utf-8", "replace")
-    except OSError:
-        return True
-    return redact.redact(text, root) != text
-
-
 def snapshot(ledger, root, sid, tool_use_id, command):
     """Note the guarded entries before a shell command runs."""
     name = _snap_name(sid, tool_use_id)
@@ -427,22 +410,9 @@ def snapshot(ledger, root, sid, tool_use_id, command):
         if rc == 0 and rc2 == 0:
             clean = set(tracked.decode("utf-8", "replace").split("\0")) - \
                 set(changed.decode("utf-8", "replace").split("\0"))
-    copy = []
-    budget = time.time() + 3  # the hook has 10 seconds; a huge untracked folder must not use them all
     for rel in files:
-        inf = entries[rel]
-        if (inf.get("git") or rel) in clean:
-            inf["src"] = "head"
-        elif time.time() < budget and not _looks_secret(root, rel, inf["st"][1]):
-            copy.append(rel)
-    if copy:
-        paths = "\n".join(entries[r].get("git") or r for r in copy) + "\n"
-        rc, oids = _git(root, "hash-object", "-w", "--no-filters", "--stdin-paths", input=paths.encode("utf-8"))
-        oids = oids.decode().split() if rc == 0 else []
-        if len(oids) == len(copy):
-            for rel, oid in zip(copy, oids):
-                entries[rel]["src"] = "blob"
-                entries[rel]["oid"] = _group(oid)
+        if (entries[rel].get("git") or rel) in clean:
+            entries[rel]["src"] = "head"
     store.write_json(root, name, {"command": command[:500], "globs": globs, "entries": entries,
                                   "head": _group(head)})
 
@@ -531,16 +501,6 @@ def _put_back(root, rel, was, head, rroot, entries):
                 fh.write(data)
             os.chmod(full, _stat.S_IMODE(was["st"][4]))
         return os.path.lexists(full)
-    if src == "blob":
-        rc, data = _git(root, "cat-file", "blob", was["oid"].replace("-", ""))
-        if rc != 0:
-            return False
-        if not _remove(full, rroot):
-            return False
-        with open(full, "wb") as fh:
-            fh.write(data)
-        os.chmod(full, _stat.S_IMODE(was["st"][4]))
-        return True
     return False
 
 
@@ -621,6 +581,6 @@ def verify(root, sid, tool_use_id, command):
     if removed:
         done.append("Removed what the command added: %s" % ", ".join(removed[:5]))
     if stuck:
-        done.append("Could not undo %s (no safe copy to put back, for example a file that may hold a secret). "
-                    "Tell the person" % ", ".join(stuck[:5]))
+        done.append("Could not undo %s, because it had changes that were never committed and the plugin keeps no "
+                    "copies. Tell the person" % ", ".join(stuck[:5]))
     return msg + " " + ". ".join(done) + "."
