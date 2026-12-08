@@ -26,7 +26,7 @@ def expiry_text(r):
     if not e:
         return ""
     k, v = e.get("kind"), e.get("value")
-    return {"branch-merged": "branch %s is merged", "tag": "tag %s exists", "version": "version >= %s",
+    return {"branch-merged": "branch %s is merged", "tag": "tag %s exists", "version": "version %s ships (project version or release tag)",
             "date": "date %s", "file-exists": "%s exists", "file-missing": "%s is gone"}.get(k, "%s") % v \
         if k != "manual" else "manual"
 

@@ -113,7 +113,7 @@ def insert_rule(root, ledger, rule, allow_supersede=True, replaces=None, out=pri
     superseded = set()
     for old, reason, covered in overlaps:
         if old["id"] in (replaces or []):
-            reason = "refined by the new rule (--replaces)"
+            reason = "refined with --replaces"
             covered = True
         if covered:
             if not rule.get("enforce") and old.get("enforce") and dedupe.polarity(old.get("text", "")) == \
