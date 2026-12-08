@@ -227,14 +227,30 @@ def check(ledger, root, tool, ti, command):
 # ------------------------------------------------------------------ writes the hook cannot see
 
 # A script, a Makefile recipe or a program can write a guarded file without naming it on the command line. So
-# before each shell command the size and time of every file under a blocking path rule are noted (never their
-# contents, so nothing secret is kept), and after it they are compared. A changed file is put back from git when it
-# matched the last commit before the command; a new file under the guarded path is removed. Claude is told why.
+# before each shell command the hook notes every entry under a blocking path rule, and after it compares.
+#
+# What is kept, and where:
+# - for every entry: its kind (file, symlink, folder) and its stat (inode, size, times, mode). Never its contents.
+# - a file that matches the last commit: nothing more. It comes back with `git restore` from that commit.
+# - a file that does not (uncommitted changes, untracked, ignored): git stores a copy of it as a loose object in the
+#   project's own .git, the same thing `git add` would do, and only the object id is noted. A file that looks like
+#   it holds a secret is never copied; if it changes, Claude is told to tell the person.
+# - a symlink: where it points.
+# Nothing is followed out of the project. A symlink that a command puts where a file or folder was is removed, not
+# written through, and nothing outside the project is ever deleted or written.
+
+import shutil
+import stat as _stat
+import subprocess
+import time
 
 SNAP_CAP = 3000
-# git commands that move the whole working tree; restoring files after them would fight the person's checkout
+BLOB_CAP = 5 * 1024 * 1024
 _TREE_MOVES_RE = re.compile(r"(?:^|[;&|(]\s*)git\s+(?:-C\s+\S+\s+)?(?:checkout|switch|pull|merge|rebase|reset|stash|"
                             r"cherry-pick|revert|bisect|worktree)\b")
+_SECRET_NAME_RE = re.compile(r"(?i)(^|/)(\.env(\..*)?|.*\.(pem|key|p12|pfx|jks|keystore)|id_[rd]sa.*|"
+                             r".*(secret|credential|token|password|passwd).*)$")
+_GLOB_CHARS = set("*?[")
 
 
 def _snap_name(sid, tool_use_id):
@@ -250,73 +266,296 @@ def _alternatives(rule):
     """Commands a path rule says to use instead (`make gen`): running them may write there."""
     enf = rule.get("enforce") or {}
     text = " ".join([enf.get("message") or "", rule.get("text") or ""])
-    return [c.strip() for c in re.findall(r"`([^`\n]+)`", text) if " " in c.strip() or c.strip() in ("make",)]
+    return [c.strip() for c in re.findall(r"`([^`\n]+)`", text) if " " in c.strip()]
 
 
-def _git_dirty(root):
-    import subprocess
+def _only_the_alternative(command, rule):
+    """True when every part of the command is the rule's own alternative or only reads. `make gen && ./fix.sh`
+    is not: the script part could write anything."""
+    alts = [" ".join(a.split()) for a in _alternatives(rule)]
+    if not alts:
+        return False
+    used = False
+    for seg in scope.split_segments(command):
+        flat = " ".join(scope.normalize_segment(seg).split())
+        if any(flat == a or flat.startswith(a + " ") for a in alts):
+            used = True
+        elif not _is_read_only(seg):
+            return False
+    return used
+
+
+def _group(oid):
+    # an object id, not a secret: grouped so the secret filter leaves it alone
+    return "-".join(oid[i:i + 8] for i in range(0, len(oid), 8)) if oid else ""
+
+
+def _git(root, *args, **kw):
     try:
-        p = subprocess.run(["git", "-C", root, "status", "--porcelain", "-z", "--untracked-files=all"],
-                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3)
-        if p.returncode != 0:
-            return None
+        p = subprocess.run(["git", "-C", root] + list(args), input=kw.get("input"), stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=kw.get("timeout", 5))
+        return p.returncode, p.stdout
     except Exception:
+        return 1, b""
+
+
+def _base(glob):
+    """The fixed folder part of a glob: app/generated/** -> app/generated. '' for a pattern like *.sql."""
+    g = glob.lstrip("/")
+    if "/" not in g:
+        return ""
+    parts = []
+    for part in g.split("/"):
+        if set(part) & _GLOB_CHARS:
+            break
+        parts.append(part)
+    if parts and parts == g.split("/"):
+        parts = parts[:-1]  # a single file: its folder
+    return "/".join(parts)
+
+
+def _info(full):
+    try:
+        st = os.lstat(full)
+    except OSError:
         return None
-    out = set()
-    for e in p.stdout.decode("utf-8", "replace").split("\0"):
-        if len(e) > 3:
-            out.add(e[3:])
+    if _stat.S_ISLNK(st.st_mode):
+        try:
+            return {"k": "l", "to": os.readlink(full)}
+        except OSError:
+            return {"k": "l", "to": ""}
+    if _stat.S_ISDIR(st.st_mode):
+        return {"k": "d"}
+    return {"k": "f", "st": [st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode]}
+
+
+def _inside(real, roots):
+    return any(real == r or real.startswith(r.rstrip(os.sep) + os.sep) for r in roots)
+
+
+def _walk(root, globs):
+    """{rel: info} for every entry under the guarded folders that a glob matches, folders included, plus the
+    folders that lead to them. Symlinks are noted, never followed, except one the project itself already uses
+    as a guarded folder (app/generated -> ../gen_out)."""
+    rroot = os.path.realpath(root)
+    out = {}
+    bases = sorted(set(_base(g) for g in globs))
+    for base in bases:
+        parts = base.split("/") if base else []
+        for k in range(1, len(parts) + 1):  # the folders on the way, so a swapped parent is noticed
+            rel = "/".join(parts[:k])
+            if rel not in out:
+                inf = _info(os.path.join(root, rel))
+                out[rel] = inf or {"k": "-"}
+        start = os.path.join(root, base) if base else root
+        if base and (out.get(base) or {}).get("k") not in ("d", "l"):
+            continue
+        if not _inside(os.path.realpath(start), [rroot]):
+            continue  # a guarded folder that leads out of the project is not walked
+        stack = [base]
+        while stack and len(out) < SNAP_CAP:
+            d = stack.pop()
+            try:
+                names = sorted(os.listdir(os.path.join(root, d) if d else root))
+            except OSError:
+                continue
+            for n in names:
+                rel = (d + "/" + n) if d else n
+                if n in expiry_skip() or rel.startswith(".claude/nsit"):
+                    continue
+                inf = _info(os.path.join(root, rel))
+                if not inf:
+                    continue
+                if inf["k"] == "d":
+                    if any(scope.glob_match(g, rel + "/x") or scope.glob_match(g, rel) for g in globs) or \
+                            any(b.startswith(rel + "/") for b in bases):
+                        out[rel] = inf
+                        stack.append(rel)
+                elif any(scope.glob_match(g, rel) for g in globs):
+                    out[rel] = inf
     return out
 
 
-def _stat(root, rel):
+def expiry_skip():
+    from . import expiry
+    return expiry.SKIP_DIRS
+
+
+def _looks_secret(root, rel, size):
+    if _SECRET_NAME_RE.search(rel):
+        return True
+    if size > BLOB_CAP:
+        return True  # too big to check, so too big to copy
     try:
-        st = os.stat(os.path.join(root, rel))
-        return [st.st_mtime_ns, st.st_size]
+        with open(os.path.join(root, rel), "rb") as f:
+            text = f.read().decode("utf-8", "replace")
     except OSError:
-        return None
+        return True
+    return redact.redact(text, root) != text
 
 
 def snapshot(ledger, root, sid, tool_use_id, command):
-    """Note the guarded files before a shell command runs."""
+    """Note the guarded entries before a shell command runs."""
     name = _snap_name(sid, tool_use_id)
+    _drop_old_snaps(root)
     rules = []
-    if command and not _TREE_MOVES_RE.search(command):
-        flat = " ".join(command.split())
-        rules = [r for r in _blocking_path_rules(ledger)
-                 if not any(" ".join(a.split()) in flat for a in _alternatives(r))]
+    from . import guards
+    reads_only = all(_is_read_only(seg) for seg in _segments(command)) and not guards.bash_write_targets(command)
+    if command and not reads_only and not _TREE_MOVES_RE.search(command):
+        rules = [r for r in _blocking_path_rules(ledger) if not _only_the_alternative(command, r)]
     if not rules:
         try:
             os.remove(store.state_path(root, name))
         except OSError:
             pass
         return
-    from . import expiry
-    expiry._walk_cache.clear()
-    files, _ = expiry.walk_files(root)
     globs = {r["id"]: r["enforce"]["forbid_path"] for r in rules}
-    seen = {}
-    for f in files:
-        if any(scope.glob_match(g, f) for g in globs.values()):
-            seen[f] = _stat(root, f)
-            if len(seen) >= SNAP_CAP:
-                break
-    dirty = _git_dirty(root)
-    import subprocess
+    entries = _walk(root, list(globs.values()))
+    rc, head = _git(root, "rev-parse", "--verify", "-q", "HEAD")
+    head = head.decode().strip() if rc == 0 else ""
+    files = [rel for rel, inf in entries.items() if inf["k"] == "f"]
+    rroot = os.path.realpath(root)
+    for rel in files:  # reached through a symlinked folder: git knows it by its real path
+        real = os.path.relpath(os.path.realpath(os.path.join(root, rel)), rroot).replace(os.sep, "/")
+        if real != rel and not real.startswith(".."):
+            entries[rel]["git"] = real
+    gitrels = [entries[r].get("git") or r for r in files]
+    clean = set()
+    if head and files:
+        rc, tracked = _git(root, "ls-files", "-z", "--", *gitrels)
+        rc2, changed = _git(root, "diff", "--name-only", "--relative", "-z", "HEAD", "--", *gitrels)
+        if rc == 0 and rc2 == 0:
+            clean = set(tracked.decode("utf-8", "replace").split("\0")) - \
+                set(changed.decode("utf-8", "replace").split("\0"))
+    copy = []
+    budget = time.time() + 3  # the hook has 10 seconds; a huge untracked folder must not use them all
+    for rel in files:
+        inf = entries[rel]
+        if (inf.get("git") or rel) in clean:
+            inf["src"] = "head"
+        elif time.time() < budget and not _looks_secret(root, rel, inf["st"][1]):
+            copy.append(rel)
+    if copy:
+        paths = "\n".join(entries[r].get("git") or r for r in copy) + "\n"
+        rc, oids = _git(root, "hash-object", "-w", "--no-filters", "--stdin-paths", input=paths.encode("utf-8"))
+        oids = oids.decode().split() if rc == 0 else []
+        if len(oids) == len(copy):
+            for rel, oid in zip(copy, oids):
+                entries[rel]["src"] = "blob"
+                entries[rel]["oid"] = _group(oid)
+    store.write_json(root, name, {"command": command[:500], "globs": globs, "entries": entries,
+                                  "head": _group(head)})
+
+
+def _drop_old_snaps(root):
+    d = store.state_dir(root)
     try:
-        head = subprocess.run(["git", "-C", root, "rev-parse", "--verify", "-q", "HEAD"], stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, timeout=3, universal_newlines=True).stdout.strip()
-    except Exception:
-        head = ""
-    store.write_json(root, name, {"command": command[:500], "globs": globs, "files": seen,
-                                  # a commit id, not a secret: grouped so the secret filter leaves it alone
-                                  "head": "-".join(head[i:i + 8] for i in range(0, len(head), 8)),
-                                  "dirty": sorted(set(seen) & dirty) if dirty is not None else None})
+        for f in os.listdir(d):
+            if f.startswith("guard-snap-"):
+                full = os.path.join(d, f)
+                if os.path.getmtime(full) < time.time() - 86400:
+                    os.remove(full)
+    except OSError:
+        pass
+
+
+def _remove(full, rroot):
+    """Take away whatever is at `full` (file, symlink or folder Claude's command made). Symlinks are unlinked,
+    never followed; nothing outside the project is touched."""
+    if not os.path.lexists(full):
+        return True
+    if not _inside(os.path.realpath(os.path.dirname(full)), [rroot]):
+        return False
+    try:
+        if os.path.islink(full) or not os.path.isdir(full):
+            os.unlink(full)
+        else:
+            shutil.rmtree(full)
+        return True
+    except OSError:
+        return False
+
+
+def _make_folders(root, rel, entries, rroot):
+    """Make sure every folder on the way to `rel` is a real folder again, as it was before."""
+    parts = rel.split("/")[:-1]
+    for k in range(1, len(parts) + 1):
+        p = "/".join(parts[:k])
+        full = os.path.join(root, p)
+        was = (entries.get(p) or {}).get("k")
+        now = _info(full)
+        if was == "l":
+            if not now or now != entries[p]:
+                if not _remove(full, rroot):
+                    return False
+                os.symlink(entries[p]["to"], full)
+            continue
+        if now and now["k"] == "d":
+            continue
+        if now and not _remove(full, rroot):
+            return False
+        try:
+            os.mkdir(full)
+        except OSError:
+            return False
+    return _inside(os.path.realpath(os.path.join(root, os.path.dirname(rel))), [rroot])
+
+
+def _put_back(root, rel, was, head, rroot, entries):
+    """-> True when the entry is as it was before the command."""
+    full = os.path.join(root, rel)
+    grel = was.get("git") or rel
+    if not _make_folders(root, rel, entries, rroot):
+        return False
+    if was["k"] == "l":
+        if not _remove(full, rroot):
+            return False
+        os.symlink(was["to"], full)
+        return True
+    if was["k"] == "d":
+        now = _info(full)
+        if now and now["k"] != "d" and not _remove(full, rroot):
+            return False
+        os.makedirs(full, exist_ok=True)
+        return True
+    src = was.get("src")
+    if src == "head" and head:
+        if not _remove(full, rroot):
+            return False
+        rc, _ = _git(root, "restore", "--source=" + head, "--worktree", "--", grel)
+        if rc != 0:
+            rc, data = _git(root, "show", head + ":" + grel)
+            if rc != 0:
+                return False
+            with open(full, "wb") as fh:
+                fh.write(data)
+            os.chmod(full, _stat.S_IMODE(was["st"][4]))
+        return os.path.lexists(full)
+    if src == "blob":
+        rc, data = _git(root, "cat-file", "blob", was["oid"].replace("-", ""))
+        if rc != 0:
+            return False
+        if not _remove(full, rroot):
+            return False
+        with open(full, "wb") as fh:
+            fh.write(data)
+        os.chmod(full, _stat.S_IMODE(was["st"][4]))
+        return True
+    return False
+
+
+def _same(was, now):
+    if not now or was["k"] != now["k"]:
+        return False
+    if was["k"] == "f":
+        return was["st"] == now["st"]
+    if was["k"] == "l":
+        return was["to"] == now["to"]
+    return True
 
 
 def verify(root, sid, tool_use_id, command):
-    """After a shell command: undo changes to guarded files. -> message for Claude, or None."""
-    import subprocess
+    """After a shell command: undo changes to guarded entries. -> message for Claude, or None."""
     path = store.state_path(root, _snap_name(sid, tool_use_id))
     snap = store.read_json(path, None)
     try:
@@ -325,59 +564,63 @@ def verify(root, sid, tool_use_id, command):
         pass
     if not isinstance(snap, dict) or not snap.get("globs") or (command and snap.get("command") != command[:500]):
         return None
-    from . import expiry, guards
-    expiry._walk_cache.clear()
-    before = snap.get("files") or {}
-    dirty = snap.get("dirty")
-    files, _ = expiry.walk_files(root)
+    from . import guards
+    rroot = os.path.realpath(root)
+    before = snap.get("entries") or {}
+    head = (snap.get("head") or "").replace("-", "")
     globs = snap["globs"]
-    now = set(f for f in files if any(scope.glob_match(g, f) for g in globs.values()))
-    touched = [f for f in before if _stat(root, f) != before[f]] + sorted(now - set(before))
-    if not touched:
+    # folders on the way first: a parent swapped for a symlink is put right before anything is walked through it
+    for rel in sorted(before, key=lambda r: r.count("/")):
+        if before[rel]["k"] in ("d", "l") and not _same(before[rel], _info(os.path.join(root, rel))):
+            _put_back(root, rel, before[rel], head, rroot, before)
+    now = _walk(root, list(globs.values()))
+    changed = sorted(r for r in before if before[r]["k"] != "-" and not _same(before[r], now.get(r) or
+                                                                              _info(os.path.join(root, r))))
+    changed = [r for r in changed if before[r]["k"] != "d" or r in now or not os.path.isdir(os.path.join(root, r))]
+    new = sorted((r for r in now if r not in before), key=lambda r: -r.count("/"))
+    touched = [r for r in changed if before[r]["k"] != "d"] + [r for r in new if now[r]["k"] != "d"]
+    touched_dirs = [r for r in new if now[r]["k"] == "d"]
+    if not touched and not touched_dirs:
         return None
     put_back, removed, stuck = [], [], []
-    for f in touched:
-        full = os.path.join(root, f)
-        if f not in before:
-            try:
-                os.remove(full)
-                removed.append(f)
-            except OSError:
-                stuck.append(f)
+    for r in new:
+        if r in now and now[r]["k"] == "d":
             continue
-        if dirty is None or f in dirty or not snap.get("head"):
-            stuck.append(f)
-            continue
+        (removed if _remove(os.path.join(root, r), rroot) else stuck).append(r)
+    for r in touched_dirs:  # deepest first; everything in them is new
+        if _remove(os.path.join(root, r), rroot):
+            removed.append(r + "/")
+    for r in sorted(changed, key=lambda r: r.count("/")):
         try:
-            p = subprocess.run(["git", "-C", root, "show", snap["head"].replace("-", "") + ":" + f], stdout=subprocess.PIPE,
-                               stderr=subprocess.DEVNULL, timeout=3)
-            if p.returncode != 0:
-                stuck.append(f)
-                continue
-            os.makedirs(os.path.dirname(full) or root, exist_ok=True)
-            with open(full, "wb") as fh:
-                fh.write(p.stdout)
-            put_back.append(f)
-        except Exception:
-            stuck.append(f)
+            ok = _put_back(root, r, before[r], head, rroot, before)
+        except OSError:
+            ok = False
+        (put_back if ok else stuck).append(r)
+    put_back = [r for r in put_back if before[r]["k"] != "d"]
     with store.Lock(root):
         ledger = store.load(root)
         hit = None
+        names = touched + touched_dirs
         for r in ledger.get("rules", []):
-            if r.get("id") in globs and any(scope.glob_match(globs[r["id"]], f) for f in touched):
+            if r.get("id") in globs and any(scope.glob_match(globs[r["id"]], f) or
+                                            scope.glob_match(globs[r["id"]], f + "/x") for f in names):
                 hit = r
                 guards.apply_violation(r)
                 break
+        if hit is None:
+            hit = next((r for r in ledger.get("rules", []) if r.get("id") in globs), None)
         store.save(root, ledger)
     if hit is None:
         return None
-    what = "the change `%s` made to %s" % (" ".join(command.split())[:80], ", ".join(touched[:3]))
+    shown = (touched + [d + "/" for d in touched_dirs])[:3]
+    what = "the change `%s` made to %s" % (" ".join(command.split())[:80], ", ".join(shown))
     msg = guards.deny_reason(hit, what).replace("Blocked: ", "Undone: ", 1)
     done = []
     if put_back:
-        done.append("Put back as it was in the last commit: %s" % ", ".join(put_back[:5]))
+        done.append("Put back as it was before the command: %s" % ", ".join(put_back[:5]))
     if removed:
-        done.append("Removed new files: %s" % ", ".join(removed[:5]))
+        done.append("Removed what the command added: %s" % ", ".join(removed[:5]))
     if stuck:
-        done.append("Could not undo %s, because it already had changes before this command. Tell the person" % ", ".join(stuck[:5]))
+        done.append("Could not undo %s (no safe copy to put back, for example a file that may hold a secret). "
+                    "Tell the person" % ", ".join(stuck[:5]))
     return msg + " " + ". ".join(done) + "."
